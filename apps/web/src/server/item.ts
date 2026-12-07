@@ -86,12 +86,19 @@ export const fetchItem = createServerFn({ method: "GET" })
     // variantQualities, usage and perf are independent reads once the group is
     // known — fire them concurrently rather than in series (postgres.js pools).
     const [variantQualities, usage, perf] = await Promise.all([
-      db.execute(sql`
-        select defindex, quality, count(*)::int as count
-        from equipped_items
-        where defindex in (${sql.join(groupDefindexes, sql`, `)})
-        group by defindex, quality
-      `) as unknown as Promise<Record<string, unknown>[]>,
+      // precomputed by the analyser (item_quality_counts) — never aggregate
+      // equipped_items in a request: it's 28M+ rows and blew the 15s timeout.
+      // Fail soft to an empty panel rather than 500 the whole page.
+      (
+        db.execute(sql`
+          select defindex, quality, count
+          from item_quality_counts
+          where defindex in ${groupDefindexes}
+        `) as unknown as Promise<Record<string, unknown>[]>
+      ).catch((err: unknown) => {
+        console.error("item_quality_counts read failed:", err);
+        return [] as Record<string, unknown>[];
+      }),
       // usage_stats now buckets populations (active_minutes_2wk × minutes) —
       // keep this page's original 2×2 matrix by selecting the matching buckets
       db.execute(sql`
@@ -402,7 +409,9 @@ export const fetchStrangeDist = createServerFn({ method: "GET" })
       select
         (select row_to_json(summary) from summary) as summary,
         coalesce((select json_agg(row_to_json(tiers)) from tiers), '[]'::json) as tiers
-    `)) as unknown as [{ summary: Record<string, unknown> | null; tiers: Record<string, unknown>[] } | undefined];
+    `)) as unknown as [
+      { summary: Record<string, unknown> | null; tiers: Record<string, unknown>[] } | undefined,
+    ];
 
     const summary = row?.summary ?? null;
     const copies = Number(summary?.["copies"] ?? 0);
@@ -414,7 +423,11 @@ export const fetchStrangeDist = createServerFn({ method: "GET" })
     const tiers: StrangeTier[] = tierRows
       .map((r) => {
         const threshold = Number(r["tier"]);
-        return { threshold, name: nameByFloor.get(threshold) ?? "Strange", count: Number(r["count"]) };
+        return {
+          threshold,
+          name: nameByFloor.get(threshold) ?? "Strange",
+          count: Number(r["count"]),
+        };
       })
       .toSorted((a, b) => a.threshold - b.threshold);
 

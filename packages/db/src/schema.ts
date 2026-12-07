@@ -250,6 +250,23 @@ export const weaponClassStats = pgTable(
 );
 
 /**
+ * Equip counts per (defindex, quality) over ALL of equipped_items, rewritten by
+ * the analyser each pass. The item page's "variant qualities" panel reads it:
+ * aggregating 28M+ equipped_items rows in a request handler blew the web_ro
+ * 15s statement_timeout on every popular item (Nov 2026).
+ */
+export const itemQualityCounts = pgTable(
+  "item_quality_counts",
+  {
+    defindex: integer().notNull(),
+    quality: smallint().notNull(),
+    count: integer().notNull(),
+    computedAt: timestamp({ withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [primaryKey({ columns: [t.defindex, t.quality] })],
+);
+
+/**
  * Precomputed top-100 per leaderboard board (see boards.ts for the key grid),
  * rewritten by the analyser every 15 minutes.
  * NOTE: web_ro needs SELECT on leaderboard_entries (deployer handles grants).

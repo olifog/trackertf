@@ -15,7 +15,13 @@ import {
 import { sql } from "drizzle-orm";
 
 const db = createDbFromEnv();
-const INTERVAL_MS = 15 * 60_000;
+/**
+ * Sleep between passes (the pass itself is ~18 min on the Nov 2026 corpus, so
+ * a cycle is pass + this). 60 min, not 15: data freshness is bounded by crawl
+ * recency anyway (~2% of the corpus recrawled per day), and at 15 min the
+ * analyser alone kept RDS busy ~54% of the time.
+ */
+const INTERVAL_MS = 60 * 60_000;
 
 /** min lifetime minutes: everyone / 500h / 1000h / 2000h / 4000h */
 const HOURS_BUCKETS = [0, 30_000, 60_000, 120_000, 240_000] as const;
@@ -330,6 +336,23 @@ async function recomputeWeaponStats(): Promise<void> {
 }
 
 /**
+ * Equip counts per (defindex, quality) for the item page's variant panel —
+ * one parallel seq scan here instead of a 15s+ aggregate per page view.
+ * delete+insert in one tx so readers keep the previous snapshot until commit.
+ */
+async function recomputeItemQualityCounts(): Promise<void> {
+  await db.transaction(async (tx) => {
+    await tx.execute(sql`delete from item_quality_counts`);
+    await tx.execute(sql`
+      insert into item_quality_counts (defindex, quality, count, computed_at)
+      select defindex, quality, count(*)::int, now()
+      from equipped_items
+      group by defindex, quality
+    `);
+  });
+}
+
+/**
  * top-100 per board across the whole metric × scope × kind × threshold grid
  * (boards.ts), plus per-board participant counts (percentile denominators)
  * into leaderboard_meta. Counts are identical for every metric in a
@@ -381,9 +404,7 @@ async function recomputeRankPop(): Promise<void> {
     await tx.execute(sql.raw(`create table rank_pop_next as ${rankPopSelectSql()}`));
   });
   await db.execute(sql.raw("create index on rank_pop_next (steamid)"));
-  await db.execute(
-    sql.raw(`create table rank_meta_next as ${rankMetaSelectSql("rank_pop_next")}`),
-  );
+  await db.execute(sql.raw(`create table rank_meta_next as ${rankMetaSelectSql("rank_pop_next")}`));
   await db.execute(sql.raw("analyze rank_pop_next"));
   await db.transaction(async (tx) => {
     await tx.execute(sql.raw("drop table if exists rank_pop, rank_meta"));
@@ -402,10 +423,11 @@ async function main(): Promise<void> {
       await recompute();
       await recordUsageHistory();
       await recomputeWeaponStats();
+      await recomputeItemQualityCounts();
       await recomputeLeaderboards();
       await recomputeRankPop();
       console.log(
-        `botness + usage_stats (+ history) + weapon_class_stats + leaderboard_entries + rank_pop recomputed in ${Date.now() - start}ms`,
+        `botness + usage_stats (+ history) + weapon_class_stats + item_quality_counts + leaderboard_entries + rank_pop recomputed in ${Date.now() - start}ms`,
       );
     } catch (err) {
       console.error("analyser run failed:", err);

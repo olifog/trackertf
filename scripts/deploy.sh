@@ -33,6 +33,10 @@ RSYNC=(rsync -az --exclude 'node_modules' --exclude '.output' --exclude 'dist' -
 "${RSYNC[@]}" packages/db/drizzle/ "$HOST:$REMOTE_DIR/packages/db/drizzle/"
 "${RSYNC[@]}" packages/steam/src/  "$HOST:$REMOTE_DIR/packages/steam/src/"
 "${RSYNC[@]}" packages/clickhouse/src/ "$HOST:$REMOTE_DIR/packages/clickhouse/src/"
+# compose carries mem limits / profiles / new services — it used to be synced
+# by hand, which silently left new config off the box. Validate before use.
+"${RSYNC[@]}" docker-compose.yml "$HOST:$REMOTE_DIR/docker-compose.yml"
+ssh $SSH_OPTS "$HOST" "cd $REMOTE_DIR && docker compose config -q"
 
 echo "==> [2/4] building images on the box"
 ssh $SSH_OPTS "$HOST" "cd $REMOTE_DIR && docker compose build"

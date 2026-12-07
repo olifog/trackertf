@@ -3,11 +3,20 @@
 # local postgres service. ClickHouse runs here as the analytics store: internal
 # services use plaintext 8123 over the docker network, Vercel connects over
 # HTTPS 8443 with the self-signed cert in ./certs (scripts/gen-ch-cert.sh).
+#
+# MEMORY: every service has a mem_limit. The box has 15GB and no swap; on
+# 2026-09-03 one unbounded process (the syncer) grew to 10.6GB, thrashed the
+# whole host for 17h and left two services dead. With per-container limits a
+# runaway gets OOM-killed inside its own cgroup and `restart` brings it back.
+# Budget (~14.5GB): clickhouse 4g, attributor 6g (steady ~4.8g), syncer 2g,
+# analyser/crawler 1g, scanner 512m.
 services:
   # Analytics store. Rebuilt from Postgres every 15 min by the syncer.
   clickhouse:
     image: clickhouse/clickhouse-server:25.3-alpine
     restart: unless-stopped
+    mem_limit: 4g
+    memswap_limit: 4g
     environment:
       CLICKHOUSE_DB: trackertf
       CLICKHOUSE_USER: trackertf
@@ -34,6 +43,8 @@ services:
       context: .
       dockerfile: apps/crawler/Dockerfile
     restart: unless-stopped
+    mem_limit: 1g
+    memswap_limit: 1g
     environment:
       DATABASE_URL: ${DATABASE_URL:?set in .env}
       STEAM_API_KEY: ${STEAM_API_KEY:?set in .env}
@@ -46,6 +57,8 @@ services:
       context: .
       dockerfile: apps/crawler/Dockerfile
     restart: unless-stopped
+    mem_limit: 1g
+    memswap_limit: 1g
     environment:
       DATABASE_URL: ${DATABASE_URL:?set in .env}
     command: ["bun", "run", "src/analyser.ts"]
@@ -55,6 +68,8 @@ services:
       context: .
       dockerfile: apps/crawler/Dockerfile
     restart: unless-stopped
+    mem_limit: 6g
+    memswap_limit: 6g
     environment:
       DATABASE_URL: ${DATABASE_URL:?set in .env}
     command: ["bun", "run", "src/attributor.ts"]
@@ -64,6 +79,8 @@ services:
       context: .
       dockerfile: apps/crawler/Dockerfile
     restart: unless-stopped
+    mem_limit: 2g
+    memswap_limit: 2g
     depends_on:
       clickhouse:
         condition: service_healthy
@@ -77,16 +94,25 @@ services:
       context: .
       dockerfile: apps/crawler/Dockerfile
     restart: unless-stopped
+    mem_limit: 512m
+    memswap_limit: 512m
     environment:
       DATABASE_URL: ${DATABASE_URL:?set in .env}
       STEAM_API_KEY: ${STEAM_API_KEY:?set in .env}
     command: ["bun", "run", "src/scanner.ts"]
 
+  # DISABLED (profile) since 2026-12: Valve casual servers vanished from
+  # GetServerList on 2026-09-23, so the sampler's pool is empty, and it wedged
+  # at 100% CPU after the Sep-3 OOM. `docker compose up -d` skips it; run with
+  # `--profile sampler` once server discovery has a new source.
   sampler:
+    profiles: ["sampler"]
     build:
       context: .
       dockerfile: apps/crawler/Dockerfile
     restart: unless-stopped
+    mem_limit: 512m
+    memswap_limit: 512m
     environment:
       DATABASE_URL: ${DATABASE_URL:?set in .env}
       STEAM_API_KEY: ${STEAM_API_KEY:?set in .env}

@@ -4,47 +4,52 @@
  * atomically EXCHANGEs them into place. Postgres stays the source of truth;
  * ClickHouse serves the heavy analytical reads (usage, combos, deltas,
  * performance) with arbitrary experience thresholds at query time.
+ *
+ * MEMORY — read before touching. The syncer must never hold a table in JS:
+ *  - The original full-load of equipped_items (~10M rows then, 28M+ now) hit
+ *    10.6GB RSS on 2026-09-03, thrashed the whole box for 17h and got
+ *    OOM-killed (see docker-compose mem_limit).
+ *  - postgres.js 3.x (3.4.9 and 3.4.10) under Bun 1.3.14 RETAINS result rows:
+ *    ~85-140MB per 1M rows streamed, with cursors AND with plain paged
+ *    queries, even after Bun.gc(true) (measured on the box 2026-12-07). Fine
+ *    for services that read a few rows; fatal here. So this file uses Bun's
+ *    native SQL client, which held flat at ~150MB RSS over 32M rows.
+ *  - Rows are pulled in key-range chunks (index-backed, ~4000 players or
+ *    ~2000 segments per chunk) and flushed to ClickHouse per chunk. Peak JS
+ *    memory is one chunk. Loadouts are folded inside ClickHouse.
  */
-import { applySchema, type Ch, createChFromEnv } from "@trackertf/clickhouse";
+import { applySchema, createChFromEnv } from "@trackertf/clickhouse";
 import { CH_SCHEMA } from "@trackertf/clickhouse/schema";
-import { createDbFromEnv } from "@trackertf/db";
-import { sql } from "drizzle-orm";
+import { SQL } from "bun";
 
-const db = createDbFromEnv();
+const DATABASE_URL = process.env["DATABASE_URL"];
+if (!DATABASE_URL) throw new Error("DATABASE_URL is not set");
+const pg = new SQL(DATABASE_URL, { prepare: false, max: 2 });
 const ch = createChFromEnv();
 const INTERVAL_MS = 15 * 60_000;
-const INSERT_CHUNK = 100_000;
+/** keys per chunk: players for steamid-keyed tables, segments for match_obs */
+const PLAYERS_PER_CHUNK = 4000;
+const SEGMENTS_PER_CHUNK = 2000;
+/** buffered rows that trigger a ClickHouse insert */
+const INSERT_ROWS = 100_000;
+
+const rssMb = () => Math.round(process.memoryUsage().rss / 1e6);
+const DEBUG = process.env["SYNC_DEBUG"] === "1";
 
 /** class-aware pan-family remap → each class's stock melee (mirrors analyser) */
-const PAN_REMAP = sql`case e.class_num
+const PAN_REMAP = `case e.class_num
   when 1 then 0 when 4 then 1 when 7 then 2 when 2 then 3 when 8 then 4
   when 6 then 5 when 3 then 6 when 9 then 7 when 5 then 8
   else coalesce(s.reskin_group, e.defindex) end`;
 
-/** gid = reskin group; cgid folds the all-class pan family into class melee */
-const ENRICHED_EQUIPPED = sql`
-  select e.steamid::text as steamid, e.class_num, e.slot, e.defindex,
-         coalesce(s.reskin_group, e.defindex) as gid,
-         case when coalesce(s.reskin_group, e.defindex)
-                   = (select coalesce(reskin_group, 264) from item_schema where defindex = 264)
-           then ${PAN_REMAP}
-           else coalesce(s.reskin_group, e.defindex) end as cgid,
-         e.quality, e.strange_kills, e.renamed,
-         coalesce(p.tf2_minutes, 0) as lifetime_min,
-         coalesce(p.tf2_minutes_2wk, 0) as active_2wk_min
-  from equipped_items e
-  join players p on p.steamid = e.steamid and p.items_status = 'ok'
-    and coalesce(p.botness, 0) < 0.5
-  left join item_schema s on s.defindex = e.defindex`;
-
-/** cgid for a loadout weapon triple (aliased `e`, item_schema `s`) — mirrors
- * ENRICHED_EQUIPPED's cgid so window_perf weapon groups match the usage tables */
-const WINDOW_CGID = sql`case when coalesce(s.reskin_group, e.defindex)
+/** cgid: reskin group, with the all-class pan family folded into class melee.
+ * Expects equipped-like `e` (defindex, class_num) and item_schema `s`. */
+const CGID = `case when coalesce(s.reskin_group, e.defindex)
               = (select coalesce(reskin_group, 264) from item_schema where defindex = 264)
          then ${PAN_REMAP}
          else coalesce(s.reskin_group, e.defindex) end`;
 
-async function swap(name: string, fill: (staging: string) => Promise<void>): Promise<void> {
+async function swap(name: string, fill: (staging: string) => Promise<unknown>): Promise<void> {
   const staging = `${name}_staging`;
   const def = CH_SCHEMA[name];
   if (!def) throw new Error(`no CH schema for ${name}`);
@@ -55,67 +60,147 @@ async function swap(name: string, fill: (staging: string) => Promise<void>): Pro
   await ch.command({ query: `DROP TABLE IF EXISTS ${staging}` });
 }
 
-async function insertRows(
-  client: Ch,
-  table: string,
-  rows: Record<string, unknown>[],
-): Promise<void> {
-  for (let i = 0; i < rows.length; i += INSERT_CHUNK) {
-    await client.insert({ table, values: rows.slice(i, i + INSERT_CHUNK), format: "JSONEachRow" });
-  }
-}
+type Row = Record<string, unknown>;
 
-async function syncEquipped(): Promise<void> {
-  const rows = (await db.execute(ENRICHED_EQUIPPED)) as unknown as Record<string, unknown>[];
-  const equipped = rows.map((r) => ({
-    steamid: r["steamid"],
-    class_num: r["class_num"],
-    slot: r["slot"],
-    defindex: r["defindex"],
-    gid: r["gid"],
-    cgid: r["cgid"],
-    quality: r["quality"],
-    strange_kills: r["strange_kills"],
-    // pg boolean → CH UInt8 (JSONEachRow accepts true/false for UInt8, but be explicit)
-    renamed: r["renamed"] ? 1 : 0,
-    lifetime_min: r["lifetime_min"],
-    active_2wk_min: r["active_2wk_min"],
-  }));
-  await swap("equipped", (staging) => insertRows(ch, staging, equipped));
+/**
+ * Bulk inserts go straight to ClickHouse's HTTP interface with Bun's native
+ * fetch (one JSONEachRow body per flush). DDL/EXCHANGE and the in-CH loadout
+ * fold use @clickhouse/client — they move no row data through JS.
+ */
+const CH_HTTP = (() => {
+  const raw = process.env["CLICKHOUSE_URL"];
+  if (!raw) throw new Error("CLICKHOUSE_URL is not set");
+  const u = new URL(raw);
+  const database = u.pathname.replace(/^\//, "") || "default";
+  const auth = `Basic ${btoa(`${decodeURIComponent(u.username) || "default"}:${decodeURIComponent(u.password)}`)}`;
+  return { base: `${u.protocol}//${u.host}/`, database, auth };
+})();
 
-  // fold flat rows into per-(player,class) loadout arrays for combo queries
-  type L = { weapon: Set<number>; all: Set<number>; lifetime: number; active: number };
-  const loadouts = new Map<string, L>();
-  for (const r of rows) {
-    const key = `${r["steamid"]}:${r["class_num"]}`;
-    let l = loadouts.get(key);
-    if (!l) {
-      l = { weapon: new Set(), all: new Set(), lifetime: 0, active: 0 };
-      l.lifetime = r["lifetime_min"] as number;
-      l.active = r["active_2wk_min"] as number;
-      loadouts.set(key, l);
-    }
-    const slot = r["slot"] as number;
-    const cgid = r["cgid"] as number;
-    if (slot <= 6) l.weapon.add(cgid);
-    if (slot <= 7) l.all.add(cgid);
-  }
-  const loadoutRows = [...loadouts.entries()].map(([key, l]) => {
-    const [steamid, classNum] = key.split(":");
-    return {
-      steamid,
-      class_num: Number(classNum),
-      weapon_gids: [...l.weapon].toSorted((a, b) => a - b),
-      all_gids: [...l.all].toSorted((a, b) => a - b),
-      lifetime_min: l.lifetime,
-      active_2wk_min: l.active,
-    };
+async function chInsertJsonEachRow(table: string, rows: Row[]): Promise<void> {
+  const params = new URLSearchParams({
+    database: CH_HTTP.database,
+    query: `INSERT INTO ${table} FORMAT JSONEachRow`,
   });
-  await swap("loadout", (staging) => insertRows(ch, staging, loadoutRows));
+  let body = "";
+  for (const r of rows) body += `${JSON.stringify(r)}\n`;
+  const res = await fetch(`${CH_HTTP.base}?${params}`, {
+    method: "POST",
+    headers: { Authorization: CH_HTTP.auth },
+    body,
+  });
+  const text = await res.text();
+  if (!res.ok)
+    throw new Error(
+      `clickhouse insert into ${table} failed (${res.status}): ${text.slice(0, 500)}`,
+    );
 }
 
-async function syncPlayerClass(): Promise<void> {
-  const rows = (await db.execute(sql`
+/**
+ * Chunk boundaries: every `every`-th value of `col` in `table`, in index order
+ * (as text so steamids and bigint ids travel the same way). Chunk i covers
+ * [bounds[i], bounds[i+1]); the last chunk is open-ended. bounds[0] is the
+ * minimum key, so nothing falls before it.
+ */
+async function boundaries(table: string, col: string, every: number): Promise<string[]> {
+  const rows = (await pg.unsafe(`
+    select k from (
+      select ${col}::text as k, row_number() over (order by ${col}) as rn from ${table}
+    ) t where rn % ${every} = 1 order by rn`)) as { k: string }[];
+  return rows.map((r) => r.k);
+}
+
+/** builds the key predicate for one chunk; every keyed column gets the range so
+ * the planner can drive each side of a join from its index */
+type Range = (col: string) => string;
+
+/**
+ * Copy a chunked Postgres query into a ClickHouse table. `query(range)` must
+ * apply range(col) to its key column(s); `$1`/`$2` are the chunk bounds, cast
+ * to `keyType`.
+ */
+async function copyChunked(
+  table: string,
+  bounds: string[],
+  keyType: "text" | "bigint",
+  query: (range: Range) => string,
+  mapRow: (r: Row) => Row = (r) => r,
+): Promise<number> {
+  const bounded = query((c) => `${c} >= $1::${keyType} and ${c} < $2::${keyType}`);
+  const openEnded = query((c) => `${c} >= $1::${keyType}`);
+  let buf: Row[] = [];
+  let total = 0;
+  const flush = async () => {
+    if (buf.length === 0) return;
+    await chInsertJsonEachRow(table, buf);
+    total += buf.length;
+    buf = [];
+  };
+  for (let i = 0; i < bounds.length; i++) {
+    const lo = bounds[i];
+    const hi = bounds[i + 1];
+    const rows = (await (hi === undefined
+      ? pg.unsafe(openEnded, [lo])
+      : pg.unsafe(bounded, [lo, hi]))) as Row[];
+    for (const r of rows) buf.push(mapRow(r));
+    if (buf.length >= INSERT_ROWS) await flush();
+    if (DEBUG && i % 20 === 0)
+      console.log(`  ${table}: chunk ${i}/${bounds.length}, ${total} rows, rss ${rssMb()}MB`);
+  }
+  await flush();
+  console.log(`  ${table.replace(/_staging$/, "")}: ${total} rows (rss ${rssMb()}MB)`);
+  return total;
+}
+
+async function syncEquipped(playerBounds: string[]): Promise<void> {
+  await swap("equipped", (staging) =>
+    copyChunked(
+      staging,
+      playerBounds,
+      "text",
+      (range) => `
+  select e.steamid::text as steamid, e.class_num, e.slot, e.defindex,
+         coalesce(s.reskin_group, e.defindex) as gid,
+         ${CGID} as cgid,
+         e.quality, e.strange_kills, e.renamed,
+         coalesce(p.tf2_minutes, 0) as lifetime_min,
+         coalesce(p.tf2_minutes_2wk, 0) as active_2wk_min
+  from equipped_items e
+  join players p on p.steamid = e.steamid and p.items_status = 'ok'
+    and coalesce(p.botness, 0) < 0.5
+  left join item_schema s on s.defindex = e.defindex
+  where ${range("e.steamid")} and ${range("p.steamid")}`,
+      // pg boolean → CH UInt8 (JSONEachRow accepts true/false for UInt8, but be explicit)
+      (r) => ({ ...r, renamed: r["renamed"] ? 1 : 0 }),
+    ),
+  );
+
+  // per-(player,class) loadout arrays for combo queries, folded from the fresh
+  // `equipped` inside ClickHouse (was a JS Map over every row)
+  await swap("loadout", async (staging) => {
+    await ch.command({
+      query: `
+        INSERT INTO ${staging}
+          (steamid, class_num, weapon_gids, all_gids, lifetime_min, active_2wk_min)
+        SELECT steamid, class_num,
+               arraySort(groupUniqArrayIf(cgid, slot <= 6)),
+               arraySort(groupUniqArrayIf(cgid, slot <= 7)),
+               any(lifetime_min), any(active_2wk_min)
+        FROM equipped
+        GROUP BY steamid, class_num`,
+      // 1.76GB peak on 31M rows (2026-12-07); clickhouse has a 4g mem_limit, so
+      // spill the aggregation to disk past 1GB rather than fail as data grows
+      clickhouse_settings: { max_bytes_before_external_group_by: "1000000000" },
+    });
+  });
+}
+
+async function syncPlayerClass(playerBounds: string[]): Promise<void> {
+  await swap("player_class", (staging) =>
+    copyChunked(
+      staging,
+      playerBounds,
+      "text",
+      (range) => `
     select c.steamid::text as steamid, c.class_num, c.playtime_seconds, c.kills,
            c.kill_assists, c.damage_dealt, c.points_scored, c.dominations,
            c.captures, c.defenses,
@@ -124,12 +209,20 @@ async function syncPlayerClass(): Promise<void> {
     from player_class_stats c
     join players p on p.steamid = c.steamid and p.stats_status = 'ok'
       and coalesce(p.botness, 0) < 0.5
-  `)) as unknown as Record<string, unknown>[];
-  await swap("player_class", (staging) => insertRows(ch, staging, rows));
+    where ${range("c.steamid")} and ${range("p.steamid")}
+  `,
+    ),
+  );
 }
 
 async function syncMatchObs(): Promise<void> {
-  const rows = (await db.execute(sql`
+  const segmentBounds = await boundaries("match_segments", "id", SEGMENTS_PER_CHUNK);
+  await swap("match_obs", (staging) =>
+    copyChunked(
+      staging,
+      segmentBounds,
+      "bigint",
+      (range) => `
     select mp.segment_id::text as segment_id, ms.server_steamid::text as server_steamid,
            ms.map, ms.region, extract(epoch from ms.started_at)::bigint as started_at,
            mp.name,
@@ -139,18 +232,25 @@ async function syncMatchObs(): Promise<void> {
            mp.first_time_played, mp.last_time_played, mp.observations
     from match_participants mp
     join match_segments ms on ms.id = mp.segment_id
-  `)) as unknown as Record<string, unknown>[];
-  await swap("match_obs", (staging) => insertRows(ch, staging, rows));
+    where ${range("mp.segment_id")} and ${range("ms.id")}
+  `,
+    ),
+  );
 }
 
 /**
  * Session performance facts: explode stat_windows' statDeltas per moved class,
  * fold the stored END loadout's slot<=6 weapons for that class into weapon_gids
- * (same PAN_REMAP/reskin_group cgid mapping as ENRICHED_EQUIPPED), and carry the
+ * (same PAN_REMAP/reskin_group cgid mapping as equipped), and carry the
  * per-window playtime (from class_deltas) + flags. Full rebuild each pass.
  */
-async function syncWindowPerf(): Promise<void> {
-  const rows = (await db.execute(sql`
+async function syncWindowPerf(playerBounds: string[]): Promise<void> {
+  await swap("window_perf", (staging) =>
+    copyChunked(
+      staging,
+      playerBounds,
+      "text",
+      (range) => `
     select sw.steamid::text as steamid,
            (sd.key)::smallint as class_num,
            extract(epoch from sw.ended_at)::bigint as ended_at,
@@ -173,7 +273,7 @@ async function syncWindowPerf(): Promise<void> {
     cross join lateral jsonb_each(sw.stat_deltas) as sd
     join players p on p.steamid = sw.steamid and coalesce(p.botness, 0) < 0.5
     left join lateral (
-      select array_agg(distinct ${WINDOW_CGID} order by ${WINDOW_CGID}) as weapon_gids
+      select array_agg(distinct ${CGID} order by ${CGID}) as weapon_gids
       from jsonb_array_elements(sw.loadout) as tri
       cross join lateral (
         select (tri.value ->> 0)::int as defindex,
@@ -183,36 +283,20 @@ async function syncWindowPerf(): Promise<void> {
       left join item_schema s on s.defindex = e.defindex
       where e.slot <= 6 and e.class_num = (sd.key)::int
     ) wg on true
-    where sw.reset = false and sw.stat_deltas <> '{}'::jsonb
-  `)) as unknown as Record<string, unknown>[];
-  const windowRows = rows.map((r) => ({
-    steamid: r["steamid"],
-    class_num: r["class_num"],
-    ended_at: r["ended_at"],
-    playtime_sec: r["playtime_sec"],
-    kills: r["kills"],
-    assists: r["assists"],
-    damage: r["damage"],
-    points: r["points"],
-    dominations: r["dominations"],
-    captures: r["captures"],
-    defenses: r["defenses"],
-    weapon_gids: r["weapon_gids"] ?? [],
-    loadout_stable: r["loadout_stable"],
-    pure_class: r["pure_class"],
-    pure_map: r["pure_map"],
-    map: r["map"],
-    lifetime_min: r["lifetime_min"],
-    active_2wk_min: r["active_2wk_min"],
-  }));
-  await swap("window_perf", (staging) => insertRows(ch, staging, windowRows));
+    where sw.reset = false and sw.stat_deltas <> '{}'::jsonb and ${range("sw.steamid")} and ${range("p.steamid")}
+  `,
+      (r) => ({ ...r, weapon_gids: r["weapon_gids"] ?? [] }),
+    ),
+  );
 }
 
 async function syncAll(): Promise<void> {
-  await syncEquipped();
-  await syncPlayerClass();
+  // one boundary scan over players (PK index) shared by the steamid-keyed copies
+  const playerBounds = await boundaries("players", "steamid", PLAYERS_PER_CHUNK);
+  await syncEquipped(playerBounds);
+  await syncPlayerClass(playerBounds);
   await syncMatchObs();
-  await syncWindowPerf();
+  await syncWindowPerf(playerBounds);
 }
 
 async function main(): Promise<void> {
