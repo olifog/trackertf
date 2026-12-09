@@ -17,3 +17,4 @@ routeTree.gen.ts
 .DS_Store
 
 .claude/
+backups/

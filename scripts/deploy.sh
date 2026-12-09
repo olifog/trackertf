@@ -36,6 +36,8 @@ RSYNC=(rsync -az --exclude 'node_modules' --exclude '.output' --exclude 'dist' -
 # compose carries mem limits / profiles / new services — it used to be synced
 # by hand, which silently left new config off the box. Validate before use.
 "${RSYNC[@]}" docker-compose.yml "$HOST:$REMOTE_DIR/docker-compose.yml"
+# box-side ops scripts (backup.sh runs from cron there)
+"${RSYNC[@]}" scripts/ "$HOST:$REMOTE_DIR/scripts/"
 ssh $SSH_OPTS "$HOST" "cd $REMOTE_DIR && docker compose config -q"
 
 echo "==> [2/4] building images on the box"
