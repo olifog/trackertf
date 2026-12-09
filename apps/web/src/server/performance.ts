@@ -1,6 +1,6 @@
 import { infiniteQueryOptions } from "@tanstack/react-query";
 import { createServerFn } from "@tanstack/react-start";
-import { chQuery } from "@trackertf/clickhouse";
+import { chQuery, PERF_MIN_PLAYTIME_SECONDS } from "@trackertf/clickhouse";
 import { schema } from "@trackertf/db";
 import { inArray } from "drizzle-orm";
 import { z } from "zod";
@@ -155,8 +155,9 @@ export interface PerfPage {
 }
 
 const PAGE_SIZE = 50;
-/** noise floor: >= 10h on the class, >= 5 equippers per group */
-const MIN_PLAYTIME_SECONDS = 36_000;
+/** noise floor: >= 10h on the class (baked into the CH *_perf tables — see
+ * PERF_MIN_PLAYTIME_SECONDS), >= 5 equippers per group */
+const MIN_PLAYTIME_SECONDS = PERF_MIN_PLAYTIME_SECONDS;
 const MIN_PLAYERS = 5;
 /** session mode: a window must span >= 10 min of class playtime to carry signal,
  * and a weapon group needs >= 10h of measured window time across >= 5 players */
@@ -259,27 +260,40 @@ async function queryItems(
   pdaGids: number[],
 ): Promise<ComboAgg[]> {
   const metric = METRICS[filters.metric].expr;
-  const groupCol = filters.reskins ? "e.cgid" : "e.defindex";
-  const rows = await chQuery<RawItemRow>(
-    getCh(),
-    `select
+  const params = baseParams(filters, offset, pdaGids);
+  // fast: equipped_perf already carries the owner's player_class stats (`p`)
+  // legacy: the original per-request equipped x player_class join
+  const build = (from: string, e: string) => {
+    const groupCol = filters.reskins ? `${e}.cgid` : `${e}.defindex`;
+    return `select
        ${groupCol} as id,
        quantileExact(0.5)(${metric}) as value,
-       toUInt32(count(distinct e.steamid)) as players,
+       toUInt32(count(distinct ${e}.steamid)) as players,
        avg(p.playtime_seconds) / 3600 as avg_hours
-     from equipped e
-     inner join player_class p on p.steamid = e.steamid and p.class_num = e.class_num
-     where ${filters.slot === -1 ? "e.slot <= 6" : "e.slot = {slot:Int8}"}
+     from ${from}
+     where ${filters.slot === -1 ? `${e}.slot <= 6` : `${e}.slot = {slot:Int8}`}
        and ${groupCol} not in {pdas:Array(UInt32)}
        and p.playtime_seconds >= {minPlaytime:UInt32}
        and p.lifetime_min >= {minMinutes:UInt32}
        and (${metric}) <= {cap:Float64}
-       ${classClause(filters.class, "e.class_num")}
+       ${classClause(filters.class, `${e}.class_num`)}
      group by ${groupCol}
      having players >= {minPlayers:UInt32}
      order by value desc, id asc
-     limit {limit:UInt32} offset {offset:UInt32}`,
-    baseParams(filters, offset, pdaGids),
+     limit {limit:UInt32} offset {offset:UInt32}`;
+  };
+  const rows = await perfFactsOrLegacy(
+    () => chQuery<RawItemRow>(getCh(), build("equipped_perf p", "p"), params),
+    () =>
+      chQuery<RawItemRow>(
+        getCh(),
+        build(
+          "equipped e inner join player_class p on p.steamid = e.steamid and p.class_num = e.class_num",
+          "e",
+        ),
+        params,
+      ),
+    offset,
   );
   return rows.map((r) => ({
     members: [r.id],
@@ -287,6 +301,34 @@ async function queryItems(
     players: r.players,
     avg_hours: r.avg_hours,
   }));
+}
+
+/**
+ * Run a lifetime-performance query against the pre-joined *_perf tables,
+ * falling back to the legacy per-request join when they're missing (web
+ * deployed before the syncer that builds them) or still empty (syncer started
+ * but its first pass hasn't filled them). An empty FIRST page is the only
+ * ambiguous case; a genuinely empty result just costs one slower query.
+ */
+async function perfFactsOrLegacy<T>(
+  fast: () => Promise<T[]>,
+  legacy: () => Promise<T[]>,
+  offset: number,
+): Promise<T[]> {
+  try {
+    const rows = await fast();
+    if (rows.length > 0 || offset > 0) return rows;
+  } catch (err) {
+    // @clickhouse/client's ClickHouseError carries code "60" / type
+    // "UNKNOWN_TABLE"; the message reads "Unknown table expression identifier"
+    const e = err as { code?: unknown; type?: unknown; message?: unknown };
+    const missing =
+      e?.code === "60" ||
+      e?.type === "UNKNOWN_TABLE" ||
+      /unknown table|UNKNOWN_TABLE|doesn't exist|does not exist/i.test(String(e?.message ?? err));
+    if (!missing) throw err;
+  }
+  return legacy();
 }
 
 /**
@@ -308,7 +350,6 @@ async function queryCombos(
   pdaGids: number[],
 ): Promise<ComboAgg[]> {
   const metric = METRICS[filters.metric].expr;
-  const thirdJoin = size === 3 ? "array join l.weapon_gids as c" : "";
   const members = size === 3 ? "[a, b, c]" : "[a, b]";
   const groupCols = size === 3 ? "a, b, c" : "a, b";
   // strict-ascending guard + drop combos formed out of a PDA/builder slot
@@ -316,30 +357,40 @@ async function queryCombos(
   const pdaFilter = letters.map((l) => `${l} not in {pdas:Array(UInt32)}`).join(" and ");
   const guard = `${size === 3 ? "a < b and b < c" : "a < b"} and ${pdaFilter}`;
   const orderCols = size === 3 ? "value desc, a asc, b asc, c asc" : "value desc, a asc, b asc";
-  const rows = await chQuery<ComboAgg>(
-    getCh(),
-    `select
+  const params = baseParams(filters, offset, pdaGids);
+  // `l` = the loadout rows; fast path is loadout_perf (stats pre-joined, so l
+  // and p are the same row), legacy joins loadout x player_class
+  const build = (from: string, l: string, join: string) => `select
        ${members} as members,
        quantileExact(0.5)(${metric}) as value,
-       toUInt32(count(distinct l.steamid)) as players,
+       toUInt32(count(distinct ${l}.steamid)) as players,
        avg(p.playtime_seconds) / 3600 as avg_hours
-     from loadout l
-     array join l.weapon_gids as a
-     array join l.weapon_gids as b
-     ${thirdJoin}
-     inner join player_class p on p.steamid = l.steamid and p.class_num = l.class_num
+     from ${from}
+     ${letters.map((x) => `array join ${l}.weapon_gids as ${x}`).join("\n     ")}
+     ${join}
      where ${guard}
        and p.playtime_seconds >= {minPlaytime:UInt32}
        and p.lifetime_min >= {minMinutes:UInt32}
        and (${metric}) <= {cap:Float64}
-       ${classClause(filters.class, "l.class_num")}
+       ${classClause(filters.class, `${l}.class_num`)}
      group by ${groupCols}
      having players >= {minPlayers:UInt32}
      order by ${orderCols}
-     limit {limit:UInt32} offset {offset:UInt32}`,
-    baseParams(filters, offset, pdaGids),
+     limit {limit:UInt32} offset {offset:UInt32}`;
+  return perfFactsOrLegacy(
+    () => chQuery<ComboAgg>(getCh(), build("loadout_perf p", "p", ""), params),
+    () =>
+      chQuery<ComboAgg>(
+        getCh(),
+        build(
+          "loadout l",
+          "l",
+          "inner join player_class p on p.steamid = l.steamid and p.class_num = l.class_num",
+        ),
+        params,
+      ),
+    offset,
   );
-  return rows;
 }
 
 /**

@@ -19,7 +19,7 @@
  *    memory is one chunk. Loadouts are folded inside ClickHouse.
  */
 import { applySchema, createChFromEnv } from "@trackertf/clickhouse";
-import { CH_SCHEMA } from "@trackertf/clickhouse/schema";
+import { CH_SCHEMA, PERF_MIN_PLAYTIME_SECONDS } from "@trackertf/clickhouse/schema";
 import { SQL } from "bun";
 
 const DATABASE_URL = process.env["DATABASE_URL"];
@@ -215,6 +215,44 @@ async function syncPlayerClass(playerBounds: string[]): Promise<void> {
   );
 }
 
+/** per-class lifetime stat columns carried onto the perf fact tables */
+const PERF_STAT_COLS =
+  "lifetime_min, playtime_seconds, kills, kill_assists, damage_dealt, points_scored, dominations, captures";
+
+/**
+ * Pre-joined /performance facts (see CH_SCHEMA.equipped_perf), built inside
+ * ClickHouse from the just-swapped `equipped`/`loadout` + `player_class`, so the
+ * web's median queries are single-table scans instead of a 31M x 3.25M join per
+ * request. Right side is pre-filtered to the playtime floor (~1/3 of rows).
+ */
+async function syncPerfFacts(): Promise<void> {
+  const pc = `(SELECT steamid, class_num, ${PERF_STAT_COLS} FROM player_class
+               WHERE playtime_seconds >= ${PERF_MIN_PLAYTIME_SECONDS})`;
+  const statSelect = PERF_STAT_COLS.split(", ")
+    .map((c) => `p.${c}`)
+    .join(", ");
+  await swap("equipped_perf", async (staging) => {
+    await ch.command({
+      query: `
+        INSERT INTO ${staging}
+          (steamid, class_num, slot, defindex, cgid, ${PERF_STAT_COLS})
+        SELECT e.steamid, e.class_num, e.slot, e.defindex, e.cgid, ${statSelect}
+        FROM equipped e
+        INNER JOIN ${pc} p ON p.steamid = e.steamid AND p.class_num = e.class_num
+        WHERE e.slot <= 6`,
+    });
+  });
+  await swap("loadout_perf", async (staging) => {
+    await ch.command({
+      query: `
+        INSERT INTO ${staging} (steamid, class_num, weapon_gids, ${PERF_STAT_COLS})
+        SELECT l.steamid, l.class_num, l.weapon_gids, ${statSelect}
+        FROM loadout l
+        INNER JOIN ${pc} p ON p.steamid = l.steamid AND p.class_num = l.class_num`,
+    });
+  });
+}
+
 async function syncMatchObs(): Promise<void> {
   const segmentBounds = await boundaries("match_segments", "id", SEGMENTS_PER_CHUNK);
   await swap("match_obs", (staging) =>
@@ -295,6 +333,7 @@ async function syncAll(): Promise<void> {
   const playerBounds = await boundaries("players", "steamid", PLAYERS_PER_CHUNK);
   await syncEquipped(playerBounds);
   await syncPlayerClass(playerBounds);
+  await syncPerfFacts();
   await syncMatchObs();
   await syncWindowPerf(playerBounds);
 }
