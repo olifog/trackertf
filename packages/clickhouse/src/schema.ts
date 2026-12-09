@@ -11,6 +11,14 @@ import type { ClickHouseClient } from "@clickhouse/client";
  * combo, delta and performance queries can filter by ARBITRARY thresholds at
  * query time — no precomputed population buckets.
  */
+/**
+ * Playtime floor (seconds on the class) baked into equipped_perf/loadout_perf.
+ * The /performance lifetime queries filter `playtime_seconds >= ` this same
+ * constant — it can be RAISED at query time, never lowered below the table's
+ * floor (rows under it simply aren't in the tables).
+ */
+export const PERF_MIN_PLAYTIME_SECONDS = 36_000;
+
 export const CH_SCHEMA: Record<string, string> = {
   // one row per equipped item (weapons slots 0-6 + cosmetics slot 7)
   equipped: `(
@@ -53,6 +61,42 @@ export const CH_SCHEMA: Record<string, string> = {
     defenses UInt64,
     lifetime_min UInt32,
     active_2wk_min UInt32
+  ) ENGINE = MergeTree ORDER BY (class_num, steamid)`,
+
+  // PERFORMANCE facts, pre-joined: equipped weapons (slot<=6) / loadouts carrying
+  // the owner's per-class lifetime stats, floored at PERF_MIN_PLAYTIME_SECONDS.
+  // Built inside ClickHouse by the syncer right after equipped + player_class.
+  // The /performance lifetime medians used to hash-join equipped (31M) x
+  // player_class (3.25M) per request — 1.25s of a ~1.6s query (2026-12-09);
+  // against these they're a single-table scan.
+  equipped_perf: `(
+    steamid UInt64,
+    class_num UInt8,
+    slot Int8,
+    defindex UInt32,
+    cgid UInt32,
+    lifetime_min UInt32,
+    playtime_seconds UInt64,
+    kills UInt64,
+    kill_assists UInt64,
+    damage_dealt UInt64,
+    points_scored UInt64,
+    dominations UInt64,
+    captures UInt64
+  ) ENGINE = MergeTree ORDER BY (class_num, slot, cgid, steamid)`,
+
+  loadout_perf: `(
+    steamid UInt64,
+    class_num UInt8,
+    weapon_gids Array(UInt32),
+    lifetime_min UInt32,
+    playtime_seconds UInt64,
+    kills UInt64,
+    kill_assists UInt64,
+    damage_dealt UInt64,
+    points_scored UInt64,
+    dominations UInt64,
+    captures UInt64
   ) ENGINE = MergeTree ORDER BY (class_num, steamid)`,
 
   // one row per (stat window, moved class): the accum stats a player gained

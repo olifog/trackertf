@@ -21,6 +21,7 @@ import {
   RATE_THRESHOLD_HOURS,
 } from "@trackertf/db/boards";
 import { BoardDistributionChart } from "#/components/board-distribution-chart";
+import { formatTopPercent } from "#/lib/stats";
 import { avatarUrl, CLASS_NAMES } from "#/lib/tf2";
 import {
   boardDistributionQueryOptions,
@@ -449,7 +450,7 @@ function LeaderboardsPage() {
                   {formatValue(row.value, def.decimals)}
                 </TableCell>
                 <TableCell className="py-1 text-right font-mono text-xs tabular-nums text-muted-foreground">
-                  {participants ? `top ${((100 * row.rank) / participants).toFixed(1)}%` : "-"}
+                  {participants ? formatTopPercent(row.rank, participants) : "-"}
                 </TableCell>
               </TableRow>
             ))}

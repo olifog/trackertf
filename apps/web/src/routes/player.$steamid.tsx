@@ -14,6 +14,7 @@ import {
 } from "#/components/ui/table";
 import { regionLabel } from "#/lib/geo";
 import { qualityColor, qualityName } from "#/lib/quality";
+import { formatTopPercent } from "#/lib/stats";
 import {
   avatarUrl,
   CLASS_NAMES,
@@ -190,7 +191,7 @@ function RanksSection({ ranks }: { ranks: PlayerRankRow[] }) {
                     </TableCell>
                     <TableCell className="py-1 text-right">
                       <span className="rounded bg-secondary/60 px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
-                        top {((100 * r.rank) / r.of).toFixed(1)}%
+                        {formatTopPercent(r.rank, r.of)}
                       </span>
                     </TableCell>
                     <TableCell className="py-1 text-right font-mono text-xs tabular-nums">

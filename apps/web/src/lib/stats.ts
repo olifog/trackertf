@@ -69,3 +69,19 @@ export function formatPValue(pValue: number, significant = pValue < 0.05): strin
   if (pValue < 0.001) return "p<0.001";
   return `p=${pValue.toFixed(pValue < 0.01 ? 3 : 2)}`;
 }
+
+/**
+ * "top X%" for a 1-based rank in a population of `of`. Rounds UP at a
+ * precision that adapts to the magnitude (whole % from 10%, 1 decimal from 1%,
+ * else 2 decimals, floored at 0.01%) so the label is always a true statement —
+ * rank 1 of 800k reads "top 0.01%", never the old toFixed(1) "top 0.0%".
+ */
+export function formatTopPercent(rank: number, of: number): string {
+  if (!(of > 0) || !(rank > 0)) return "-";
+  const pct = Math.min(100, (100 * rank) / of);
+  const decimals = pct >= 10 ? 0 : pct >= 1 ? 1 : 2;
+  const step = 10 ** decimals;
+  // epsilon so exact values (e.g. 0.1) don't ceil past themselves
+  const up = Math.max(1 / step, Math.ceil(pct * step - 1e-9) / step);
+  return `top ${up.toFixed(decimals)}%`;
+}

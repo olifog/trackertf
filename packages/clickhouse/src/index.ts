@@ -1,7 +1,7 @@
 import { type ClickHouseClient, createClient } from "@clickhouse/client";
 
 export type Ch = ClickHouseClient;
-export { CH_SCHEMA, applySchema } from "./schema.ts";
+export { CH_SCHEMA, PERF_MIN_PLAYTIME_SECONDS, applySchema } from "./schema.ts";
 
 /**
  * Build a ClickHouse client from a single `CLICKHOUSE_URL` of the form
