@@ -31,8 +31,10 @@ import {
   TableHeader,
   TableRow,
 } from "#/components/ui/table";
+import { SamplingEndedNotice } from "#/components/sampling-ended-notice";
 import { InfoTip } from "#/components/ui/info-tip";
 import { NOT_ENOUGH_DATA } from "#/lib/copy";
+import { SAMPLING_ENDED_ON } from "#/lib/sampling";
 import { formatAgo } from "#/lib/tf2";
 import {
   type ContinentRow,
@@ -404,6 +406,9 @@ function ServersPage() {
   const communityPlayers = Math.max(0, totals.players - totals.officialPlayers);
   const communityServers = Math.max(0, totals.servers - totals.officialServers);
   const avgFill = totals.officialServers > 0 ? totals.officialPlayers / totals.officialServers : 0;
+  // Valve's casual servers vanished from GetServerList on 2026-09-23 (lib/sampling.ts);
+  // an empty official pool now means "unlisted", not "nobody playing"
+  const officialHidden = overview.scannedAt !== null && totals.officialServers === 0;
   const seatFill = totals.capacity > 0 ? totals.players / totals.capacity : 0;
   const emptyCommunity = totals.emptyCommunityServers;
   const communityTotal = communityServers + emptyCommunity;
@@ -427,16 +432,26 @@ function ServersPage() {
         <p className="text-muted-foreground">{NOT_ENOUGH_DATA}</p>
       ) : (
         <>
+          {officialHidden && (
+            <SamplingEndedNotice>
+              Counts here cover community servers only; official columns read 0 since{" "}
+              {SAMPLING_ENDED_ON}.
+            </SamplingEndedNotice>
+          )}
           <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
             <Stat
-              label="players online"
+              label={officialHidden ? "players on listed servers" : "players online"}
               value={totals.players.toLocaleString()}
               sub={`${totals.bots.toLocaleString()} bots`}
             />
             <Stat
               label="official players"
-              value={totals.officialPlayers.toLocaleString()}
-              sub={`${avgFill.toFixed(1)} avg / server`}
+              value={officialHidden ? "unlisted" : totals.officialPlayers.toLocaleString()}
+              sub={
+                officialHidden
+                  ? `hidden by Valve since ${SAMPLING_ENDED_ON}`
+                  : `${avgFill.toFixed(1)} avg / server`
+              }
             />
             <Stat label="community players" value={communityPlayers.toLocaleString()} />
             <Stat

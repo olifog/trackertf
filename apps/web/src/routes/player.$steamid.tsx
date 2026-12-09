@@ -680,13 +680,20 @@ function formatSessionLength(seconds: number): string {
  * can pin it. Only shown for players the attributor has matched to sampler
  * segments — hence gated on a non-empty list by the caller. */
 function SessionsSection({ sessions }: { sessions: PlayerSessions }) {
+  // the map is only ever pinned from casual-match sampling, which ended
+  // (lib/sampling.ts) — drop the column instead of a wall of "—"
+  const showMap = sessions.sessions.some((s) => s.map !== null);
   return (
     <div>
       <h2 className="mb-2 font-heading text-lg font-semibold">
         Recent sessions
         <InfoTip
           className="ml-1.5"
-          text="Reconstructed from stat-snapshot gaps. Map shown only when pinnable."
+          text={
+            showMap
+              ? "Reconstructed from stat-snapshot gaps. Map shown only when pinnable."
+              : "Reconstructed from stat-snapshot gaps."
+          }
         />
       </h2>
       <FilterableList items={sessions.sessions} maxHeightClassName="max-h-[24rem]">
@@ -697,7 +704,7 @@ function SessionsSection({ sessions }: { sessions: PlayerSessions }) {
                 <TableHead className="w-28 text-right">When</TableHead>
                 <TableHead className="w-24 text-right">Played</TableHead>
                 <TableHead>Classes</TableHead>
-                <TableHead className="hidden w-40 sm:table-cell">Map</TableHead>
+                {showMap && <TableHead className="hidden w-40 sm:table-cell">Map</TableHead>}
               </TableRow>
             </TableHeader>
             <TableBody>
@@ -731,9 +738,11 @@ function SessionsSection({ sessions }: { sessions: PlayerSessions }) {
                       ))}
                     </span>
                   </TableCell>
-                  <TableCell className="hidden py-1 font-mono text-xs text-muted-foreground sm:table-cell">
-                    {s.map ?? "—"}
-                  </TableCell>
+                  {showMap && (
+                    <TableCell className="hidden py-1 font-mono text-xs text-muted-foreground sm:table-cell">
+                      {s.map ?? "—"}
+                    </TableCell>
+                  )}
                 </TableRow>
               ))}
             </TableBody>
