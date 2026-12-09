@@ -96,16 +96,40 @@ async function chInsertJsonEachRow(table: string, rows: Row[]): Promise<void> {
 }
 
 /**
+ * Run one idempotent read/insert step, retrying transient failures. A sync is
+ * ~10 minutes and ~1000 statements; on 2026-12-08/09 Bun's SQL client
+ * occasionally saw ERR_POSTGRES_CONNECTION_CLOSED mid-sync, which used to throw
+ * away the whole pass. Each chunk read and each ClickHouse flush can safely
+ * re-run on its own: reads are pure, and a failed insert wrote nothing (one
+ * HTTP request = one atomic insert).
+ */
+async function withRetry<T>(what: string, fn: () => Promise<T>, attempts = 4): Promise<T> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await fn();
+    } catch (err) {
+      if (attempt >= attempts) throw err;
+      const waitMs = 2000 * 2 ** (attempt - 1);
+      const msg = err instanceof Error ? err.message.split("\n")[0] : String(err);
+      console.warn(`  ${what}: attempt ${attempt} failed (${msg}); retrying in ${waitMs}ms`);
+      await Bun.sleep(waitMs);
+    }
+  }
+}
+
+/**
  * Chunk boundaries: every `every`-th value of `col` in `table`, in index order
  * (as text so steamids and bigint ids travel the same way). Chunk i covers
  * [bounds[i], bounds[i+1]); the last chunk is open-ended. bounds[0] is the
  * minimum key, so nothing falls before it.
  */
 async function boundaries(table: string, col: string, every: number): Promise<string[]> {
-  const rows = (await pg.unsafe(`
+  const rows = (await withRetry(`boundaries ${table}`, () =>
+    pg.unsafe(`
     select k from (
       select ${col}::text as k, row_number() over (order by ${col}) as rn from ${table}
-    ) t where rn % ${every} = 1 order by rn`)) as { k: string }[];
+    ) t where rn % ${every} = 1 order by rn`),
+  )) as { k: string }[];
   return rows.map((r) => r.k);
 }
 
@@ -131,16 +155,17 @@ async function copyChunked(
   let total = 0;
   const flush = async () => {
     if (buf.length === 0) return;
-    await chInsertJsonEachRow(table, buf);
+    const rows = buf;
+    await withRetry(`insert ${table}`, () => chInsertJsonEachRow(table, rows));
     total += buf.length;
     buf = [];
   };
   for (let i = 0; i < bounds.length; i++) {
     const lo = bounds[i];
     const hi = bounds[i + 1];
-    const rows = (await (hi === undefined
-      ? pg.unsafe(openEnded, [lo])
-      : pg.unsafe(bounded, [lo, hi]))) as Row[];
+    const rows = (await withRetry(`${table} chunk ${i}`, () =>
+      hi === undefined ? pg.unsafe(openEnded, [lo]) : pg.unsafe(bounded, [lo, hi]),
+    )) as Row[];
     for (const r of rows) buf.push(mapRow(r));
     if (buf.length >= INSERT_ROWS) await flush();
     if (DEBUG && i % 20 === 0)
