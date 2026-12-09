@@ -8,15 +8,22 @@
 # 2026-09-03 one unbounded process (the syncer) grew to 10.6GB, thrashed the
 # whole host for 17h and left two services dead. With per-container limits a
 # runaway gets OOM-killed inside its own cgroup and `restart` brings it back.
-# Budget (~14.5GB): clickhouse 4g, attributor 6g (steady ~4.8g), syncer 2g,
-# analyser/crawler 1g, scanner 512m.
+# Budget: attributor 6g, syncer 2g, analyser/crawler 1g, scanner 512m;
+# clickhouse is unlimited on purpose (see its service comment). Real steady
+# usage is ~3-6GB of the 15GB host.
 services:
   # Analytics store. Rebuilt from Postgres every 15 min by the syncer.
   clickhouse:
     image: clickhouse/clickhouse-server:25.3-alpine
     restart: unless-stopped
-    mem_limit: 4g
-    memswap_limit: 4g
+    # NO mem_limit for clickhouse, deliberately. Inside a memory cgroup its
+    # server-wide memory check misfires: with memory_worker_use_cgroup it counts
+    # the page cache, which always grows to near the limit, and without it it
+    # trusts jemalloc.resident, which spiked 4-5GB while real RSS was ~1.1GB.
+    # Either way it killed syncer inserts and web queries with
+    # MEMORY_LIMIT_EXCEEDED (2026-12-08/09). Unlimited, it ran for months at
+    # ~1.2GB under its own default cap (0.9 x host RAM). The Sep-3 runaway was
+    # the syncer, which IS limited.
     environment:
       CLICKHOUSE_DB: trackertf
       CLICKHOUSE_USER: trackertf
