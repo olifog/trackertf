@@ -4,6 +4,7 @@ import { chQuery } from "@trackertf/clickhouse";
 import { sql } from "drizzle-orm";
 import { z } from "zod";
 import { getCh } from "./ch.ts";
+import { CH_MATCH_ANCHOR } from "#/lib/sampling";
 import { getDb } from "./db.ts";
 
 /**
@@ -53,7 +54,9 @@ export const fetchRecentSegments = createServerFn({ method: "GET" })
       from match_obs
       -- WHERE references the raw column (scan bound); the SELECT alias must NOT
       -- be named started_at or CH binds it here to the any() aggregate and errors
-      where started_at > now() - toIntervalDay(30)
+      -- windows anchor to the newest sampled segment, not now(): sampling ended
+      -- (lib/sampling.ts) and the frozen archive should stay browsable
+      where started_at > ${CH_MATCH_ANCHOR} - toIntervalDay(30)
       group by segment_id
       order by started_unix desc
       limit {limit:UInt32}`,
@@ -192,7 +195,7 @@ export interface LeaderRow {
 }
 
 export const matchLeaderFiltersSchema = z.object({
-  /** only segments started within the last N days */
+  /** only segments started within the N days before the newest sampled segment */
   days: z.number().int().min(1).max(14).catch(3).default(3),
   /** minimum sampling observations per participant */
   minObs: z.number().int().min(2).max(20).catch(3).default(3),
@@ -224,7 +227,7 @@ export const fetchMatchLeaderboard = createServerFn({ method: "GET" })
         and last_seen > first_seen
         and (toUnixTimestamp(last_seen) - toUnixTimestamp(first_seen)) >= {minWin:UInt32}
         and last_score >= first_score
-        and started_at > now() - toIntervalDay({days:UInt16})
+        and started_at > ${CH_MATCH_ANCHOR} - toIntervalDay({days:UInt16})
       order by pph desc
       limit 100`,
       { minObs: data.minObs, minWin: data.minWindowMin * 60, days: data.days },

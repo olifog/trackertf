@@ -2,6 +2,7 @@ import { keepPreviousData, useQuery, useSuspenseQuery } from "@tanstack/react-qu
 import { createFileRoute, Link, stripSearchParams } from "@tanstack/react-router";
 import { useMemo, useState } from "react";
 import { Bar, BarChart, CartesianGrid, XAxis, YAxis } from "recharts";
+import { SamplingEndedNotice } from "#/components/sampling-ended-notice";
 import { Card, CardContent, CardHeader, CardTitle } from "#/components/ui/card";
 import { FilterRow, Segmented } from "#/components/ui/filter-bar";
 import { FilterableList } from "#/components/ui/filterable-list";
@@ -589,7 +590,9 @@ function MergedMapRows({
 }) {
   const mixClasses = row.mix
     ? fixedOrder
-      ? row.mix.classes.toSorted((a, b) => classOrderIndex(a.classNum) - classOrderIndex(b.classNum))
+      ? row.mix.classes.toSorted(
+          (a, b) => classOrderIndex(a.classNum) - classOrderIndex(b.classNum),
+        )
       : row.mix.classes
     : [];
   return (
@@ -873,6 +876,10 @@ function MatchesPage() {
         <InfoTip text="Pts/hr = (last − first score) / hours observed on casual. Names are in-game; profile matches are probabilistic." />
       </div>
 
+      <SamplingEndedNotice archive>
+        Time windows count back from the last sampled match.
+      </SamplingEndedNotice>
+
       <CasualSnapshot segments={segments} leaders={leaders} />
 
       <MapsSection />
@@ -889,7 +896,9 @@ function MatchesPage() {
                 </Segment>
               ))}
             </Segmented>
-            <span className="text-[11px] text-muted-foreground">segments started within</span>
+            <span className="text-[11px] text-muted-foreground">
+              segments started within, before the last sampled match
+            </span>
           </FilterRow>
           <FilterRow label="Min obs">
             <Segmented>
