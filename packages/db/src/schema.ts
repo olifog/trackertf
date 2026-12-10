@@ -377,8 +377,13 @@ export const matchSegments = pgTable(
     id: bigserial({ mode: "number" }).primaryKey(),
     serverSteamid: text().notNull(),
     map: text().notNull(),
-    /** Valve region code from GetServerList (255 = unknown/SDR) */
+    /** Valve region code (0-7, GetServerList scheme). Before 2026-12 always
+     * 255 (unknown/SDR); since presence discovery, derived from the server's
+     * SDR datacenter geo (sdr_pops.region). */
     region: smallint().notNull(),
+    /** SDR datacenter code from A2S sdr_popid ("atl", "vie"…) → sdr_pops.code.
+     * NULL for segments recorded before 2026-12. */
+    sdrPop: text("sdr_pop"),
     startedAt: timestamp({ withTimezone: true }).notNull(),
     endedAt: timestamp({ withTimezone: true }).notNull(),
     /** number of successful player-query rounds folded into this segment */
@@ -397,6 +402,57 @@ export const matchSegments = pgTable(
     index("match_segments_map_idx").on(t.map),
   ],
 );
+
+/**
+ * PRESENCE sightings: a known steamid seen on a specific game server at a
+ * point in time, from the `gameserverip`/`gameserversteamid` fields that
+ * GetPlayerSummaries returns for public players who are in TF2 right now
+ * (docs/data-sources.md #1/#2). Written by the crawler, from summaries it
+ * already fetches (zero extra calls), and by the sampler's discovery sweeps.
+ *
+ * Joining (server_steamid, observed_at) to match_segments (server_steamid,
+ * started_at..ended_at) links a steamid to a match EXACTLY, no name matching.
+ * TODO(attributor): prefer these exact links over fuzzy name scoring:
+ *   select ms.id as segment_id, pp.steamid
+ *   from player_presence pp
+ *   join match_segments ms on ms.server_steamid = pp.server_steamid
+ *    and pp.observed_at between ms.started_at and ms.ended_at
+ * (then map steamid → participant name via players.personaname).
+ *
+ * Retention: the sampler deletes rows older than 30 days once a day.
+ */
+export const playerPresence = pgTable(
+  "player_presence",
+  {
+    id: bigserial({ mode: "number" }).primaryKey(),
+    steamid: text().notNull(),
+    /** "ip:port" as reported; 169.254.x.x = SDR FakeIP (hidden Valve MM server) */
+    serverAddr: text().notNull(),
+    serverSteamid: text(),
+    observedAt: timestamp({ withTimezone: true }).notNull().defaultNow(),
+    /** 'crawler' | 'sampler' */
+    source: text().notNull(),
+  },
+  (t) => [
+    index("player_presence_server_observed_idx").on(t.serverSteamid, t.observedAt),
+    index("player_presence_steamid_observed_idx").on(t.steamid, t.observedAt),
+    index("player_presence_observed_idx").on(t.observedAt),
+  ],
+);
+
+/**
+ * Valve SDR relay datacenters ("pops") from ISteamApps/GetSDRConfig, refreshed
+ * daily by the sampler. `region` is the GetServerList-scheme code derived from
+ * the pop's geo (packages/steam regionFromGeo); match_segments.sdr_pop → code.
+ */
+export const sdrPops = pgTable("sdr_pops", {
+  code: text().primaryKey(),
+  description: text(),
+  lon: real(),
+  lat: real(),
+  region: smallint().notNull(),
+  updatedAt: timestamp({ withTimezone: true }).notNull().defaultNow(),
+});
 
 /**
  * Per-player-name score trajectory endpoints within a match segment. Only raw

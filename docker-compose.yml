@@ -108,12 +108,11 @@ services:
       STEAM_API_KEY: ${STEAM_API_KEY:?set in .env}
     command: ["bun", "run", "src/scanner.ts"]
 
-  # DISABLED (profile) since 2026-12: Valve casual servers vanished from
-  # GetServerList on 2026-09-23, so the sampler's pool is empty, and it wedged
-  # at 100% CPU after the Sep-3 OOM. `docker compose up -d` skips it; run with
-  # `--profile sampler` once server discovery has a new source.
+  # Discovers Valve casual servers from player PRESENCE (GetPlayerSummaries
+  # gameserverip → hidden SDR FakeIP), since they left GetServerList on
+  # 2026-09-23 (docs/data-sources.md #1). Set SAMPLER_DRY_RUN=1 to run without
+  # DB writes.
   sampler:
-    profiles: ["sampler"]
     build:
       context: .
       dockerfile: apps/crawler/Dockerfile
@@ -124,6 +123,8 @@ services:
       DATABASE_URL: ${DATABASE_URL:?set in .env}
       STEAM_API_KEY: ${STEAM_API_KEY:?set in .env}
       SAMPLER_CALLS_PER_DAY: ${SAMPLER_CALLS_PER_DAY:-15000}
+      SAMPLER_DISCOVERY_CALLS_PER_DAY: ${SAMPLER_DISCOVERY_CALLS_PER_DAY:-2000}
+      SAMPLER_DRY_RUN: ${SAMPLER_DRY_RUN:-0}
     command: ["bun", "run", "src/sampler.ts"]
 
 volumes:

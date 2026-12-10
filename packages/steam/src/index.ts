@@ -2,11 +2,15 @@ import type { z } from "zod";
 import { TokenBucket } from "./ratelimit.ts";
 import {
   type BackpackItem,
+  type FakeIpInfo,
   type FakeIpPlayer,
   type Friend,
   type GameServer,
   type PlayerSummary,
+  type SdrPop,
   getFriendListResponse,
+  getSdrConfigResponse,
+  queryByFakeIpInfoResponse,
   getOwnedGamesResponse,
   getPlayerBansResponse,
   getPlayerItemsResponse,
@@ -20,7 +24,7 @@ import {
 } from "./schemas.ts";
 
 export { TokenBucket } from "./ratelimit.ts";
-export type { BackpackItem, FakeIpPlayer, Friend, GameServer, PlayerSummary };
+export type { BackpackItem, FakeIpInfo, FakeIpPlayer, Friend, GameServer, PlayerSummary, SdrPop };
 
 const BASE = "https://api.steampowered.com";
 
@@ -53,6 +57,12 @@ export interface SteamClientOptions {
    * the client behaves exactly as before (local bucket only).
    */
   beforeCall?: (endpoint: string) => Promise<void>;
+  /**
+   * Per-request timeout (default 20s), covering the body read too. Without one
+   * a hung connection can stall a caller forever: the sampler's 17h stall on
+   * 2026-09-03/04 began with a GetServerList request that never returned.
+   */
+  timeoutMs?: number;
 }
 
 export class SteamClient {
@@ -61,6 +71,7 @@ export class SteamClient {
   readonly #fetch: typeof fetch;
   readonly #onResult: ((endpoint: string, outcome: string) => void) | undefined;
   readonly #beforeCall: ((endpoint: string) => Promise<void>) | undefined;
+  readonly #timeoutMs: number;
 
   constructor(opts: SteamClientOptions) {
     this.#key = opts.apiKey;
@@ -68,6 +79,7 @@ export class SteamClient {
     this.#fetch = opts.fetchImpl ?? fetch;
     this.#onResult = opts.onResult;
     this.#beforeCall = opts.beforeCall;
+    this.#timeoutMs = opts.timeoutMs ?? 20_000;
   }
 
   async #get<S extends z.ZodType>(
@@ -98,7 +110,11 @@ export class SteamClient {
     const search = new URLSearchParams({ key: this.#key, ...params });
     let res: Response;
     try {
-      res = await this.#fetch(`${BASE}${path}?${search}`);
+      // the signal also covers the res.json() body read below; a timeout there
+      // lands in its catch → null → schema error (transient), never a hang
+      res = await this.#fetch(`${BASE}${path}?${search}`, {
+        signal: AbortSignal.timeout(this.#timeoutMs),
+      });
     } catch (err) {
       return { kind: "error", status: undefined, message: String(err) };
     }
@@ -267,6 +283,32 @@ export class SteamClient {
     return players ? { kind: "ok", data: players } : { kind: "empty" };
   }
 
+  /** A2S_INFO via the FakeIP proxy: name, map, gametype tags, player counts,
+   * SDR pop. The sampler uses it to confirm a presence-discovered address is a
+   * Valve matchmaking server and to track map changes. */
+  async queryFakeIpInfo(addr: string): Promise<SteamResult<FakeIpInfo>> {
+    const res = await this.#get(
+      "/IGameServersService/QueryByFakeIP/v1/",
+      { ...fakeAddrParams(addr), app_id: "440", query_type: "1" },
+      queryByFakeIpInfoResponse,
+    );
+    if (res.kind !== "ok") return res;
+    const info = res.data.response.ping_data;
+    return info ? { kind: "ok", data: info } : { kind: "empty" };
+  }
+
+  /** Valve's SDR relay datacenters for TF2, keyed by pop code ("atl", "vie"…). */
+  async getSdrConfig(): Promise<SteamResult<ReadonlyMap<string, SdrPop>>> {
+    const res = await this.#get(
+      "/ISteamApps/GetSDRConfig/v1/",
+      { appid: "440" },
+      getSdrConfigResponse,
+    );
+    if (res.kind !== "ok") return res;
+    const pops = res.data.pops;
+    return pops ? { kind: "ok", data: new Map(Object.entries(pops)) } : { kind: "empty" };
+  }
+
   async queryFakeIpRules(addr: string): Promise<SteamResult<ReadonlyMap<string, string>>> {
     const res = await this.#get(
       "/IGameServersService/QueryByFakeIP/v1/",
@@ -279,6 +321,53 @@ export class SteamClient {
       ? { kind: "ok", data: new Map(rules.map((r) => [r.rule, r.value])) }
       : { kind: "empty" };
   }
+}
+
+/** True for an SDR FakeIP address ("169.254.x.x:port"), which is how Valve's
+ * hidden matchmaking servers appear in player presence. */
+export function isFakeIpAddr(addr: string | undefined): addr is string {
+  return typeof addr === "string" && /^169\.254\.\d{1,3}\.\d{1,3}:\d+$/.test(addr);
+}
+
+/**
+ * A2S `sdr_popid` → SDR pop code. Valve packs the code's ASCII bytes
+ * big-endian into the integer: 6386796 = 0x61746c = "atl", 7760229 = "vie".
+ * Returns undefined for anything that doesn't decode to 2-4 lowercase
+ * alphanumerics, so garbage never becomes a fake datacenter.
+ */
+export function decodeSdrPopId(popid: number | undefined): string | undefined {
+  if (popid === undefined || !Number.isInteger(popid) || popid <= 0 || popid > 0xffffffff) {
+    return undefined;
+  }
+  let code = "";
+  for (let shift = 24; shift >= 0; shift -= 8) {
+    const byte = Math.floor(popid / 2 ** shift) % 256;
+    if (byte !== 0) code += String.fromCharCode(byte);
+  }
+  return /^[a-z0-9]{2,4}$/.test(code) ? code : undefined;
+}
+
+/**
+ * Valve GetServerList region code (the scheme match_segments.region and the
+ * web's regionLabel use) from an SDR pop's [lon, lat]. Coarse continent boxes
+ * are enough: pops sit in a few dozen well-separated metros.
+ *   0 US East · 1 US West · 2 South America · 3 Europe · 4 Asia ·
+ *   5 Australia · 6 Middle East · 7 Africa · 255 unknown
+ */
+export function regionFromGeo(lon: number | undefined, lat: number | undefined): number {
+  if (lon === undefined || lat === undefined || !Number.isFinite(lon) || !Number.isFinite(lat)) {
+    return 255;
+  }
+  if (lon < -30) {
+    if (lat < 15) return 2; // South / Central America
+    return lon < -100 ? 1 : 0; // North America, split at roughly the Rockies
+  }
+  if (lat < -10 && lon > 110) return 5; // Australia / NZ
+  if (lat < 5 && lon >= -20 && lon <= 55) return 7; // sub-Saharan Africa
+  if (lon >= 34 && lon <= 60 && lat >= 12 && lat <= 42) return 6; // Middle East
+  if (lon > 60) return 4; // Asia, incl. India
+  if (lat >= 35) return 3; // Europe
+  return 7; // North Africa
 }
 
 /** QueryByFakeIP wants the IP packed as a uint32. */

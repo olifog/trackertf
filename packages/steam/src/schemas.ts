@@ -8,6 +8,14 @@ export const playerSummarySchema = z.object({
   profileurl: z.string().optional(),
   /** ISO 3166-1 alpha-2, only present on public profiles that set a country */
   loccountrycode: z.string().optional(),
+  /** PRESENCE (public game details only): the app the player is in right now,
+   * and, when they're on a game server, its address + steamid. Casual players
+   * on Valve matchmaking servers show a hidden SDR FakeIP (169.254.x.x:port)
+   * that is NOT in GetServerList since 2026-09-23 — the sampler's discovery
+   * route (docs/data-sources.md #1). */
+  gameid: z.string().optional(),
+  gameserverip: z.string().optional(),
+  gameserversteamid: z.string().optional(),
 });
 export type PlayerSummary = z.infer<typeof playerSummarySchema>;
 
@@ -135,6 +143,36 @@ export const queryByFakeIpPlayersResponse = z.object({
   response: z.object({
     players_data: z.object({ players: z.array(fakeIpPlayerSchema).optional() }).optional(),
   }),
+});
+
+/** QueryByFakeIP query_type=1 (A2S_INFO). sdr_popid packs the SDR datacenter
+ * code as big-endian ASCII (6386796 = "atl"); see decodeSdrPopId. */
+export const fakeIpInfoSchema = z.object({
+  server_name: z.string().default(""),
+  steamid: z.string().optional(),
+  map: z.string().default(""),
+  gametype: z.string().default(""),
+  num_players: z.number().default(0),
+  max_players: z.number().default(0),
+  num_bots: z.number().default(0),
+  sdr_popid: z.number().optional(),
+});
+export type FakeIpInfo = z.infer<typeof fakeIpInfoSchema>;
+
+export const queryByFakeIpInfoResponse = z.object({
+  response: z.object({ ping_data: fakeIpInfoSchema.optional() }),
+});
+
+/** ISteamApps/GetSDRConfig: Valve's relay datacenters ("pops") keyed by code. */
+export const sdrPopSchema = z.object({
+  desc: z.string().optional(),
+  /** [longitude, latitude] */
+  geo: z.array(z.number()).optional(),
+});
+export type SdrPop = z.infer<typeof sdrPopSchema>;
+
+export const getSdrConfigResponse = z.object({
+  pops: z.record(z.string(), sdrPopSchema).optional(),
 });
 
 export const queryByFakeIpRulesResponse = z.object({

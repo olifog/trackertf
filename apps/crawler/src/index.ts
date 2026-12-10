@@ -210,6 +210,25 @@ async function flushEnrichment(force = false): Promise<void> {
 
   const summaries = await steam.getPlayerSummaries(batch);
   if (summaries.kind === "ok") {
+    // presence piggyback (zero extra calls): anyone in TF2 on a server right
+    // now gets an exact steamid → server sighting (player_presence). The
+    // sampler also reads recent FakeIP rows from here as free discovery input.
+    const presence = summaries.data
+      .filter((p) => p.gameid === "440" && p.gameserverip)
+      .map((p) => ({
+        steamid: p.steamid,
+        serverAddr: p.gameserverip as string,
+        serverSteamid: p.gameserversteamid ?? null,
+        source: "crawler",
+      }));
+    if (presence.length > 0) {
+      try {
+        await db.insert(schema.playerPresence).values(presence);
+      } catch (err) {
+        // optional data: never let it break profile enrichment
+        console.warn("player_presence insert failed:", err);
+      }
+    }
     for (const p of summaries.data) {
       await db
         .update(schema.players)
