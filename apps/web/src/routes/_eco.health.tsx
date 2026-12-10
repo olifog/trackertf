@@ -18,7 +18,6 @@ import {
 } from "#/components/ui/table";
 import { InfoTip } from "#/components/ui/info-tip";
 import { countryFlag, countryName } from "#/lib/geo";
-import { SAMPLING_ENDED_ON } from "#/lib/sampling";
 import { CLASS_NAMES, formatAgo } from "#/lib/tf2";
 import { healthQueryOptions } from "#/server/health";
 
@@ -147,16 +146,12 @@ function DataPage() {
                 ? "—"
                 : fmtCompact(population.estimatedCasual14d)
             }
-            sub={
-              population.estimatedCasual14d === null
-                ? `needs casual sampling (ended ${SAMPLING_ENDED_ON})`
-                : "distinct, 14d (estimate)"
-            }
+            sub="distinct, 14d (estimate)"
           />
           <Stat
             label="crawl coverage"
             value={coverage === null ? "—" : `${coverage.toFixed(1)}%`}
-            sub={coverage === null ? "needs the casual estimate" : "of est. active casual"}
+            sub="of est. active casual"
           />
         </div>
       </div>

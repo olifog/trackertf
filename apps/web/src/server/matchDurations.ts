@@ -2,7 +2,6 @@ import { queryOptions } from "@tanstack/react-query";
 import { createServerFn } from "@tanstack/react-start";
 import { sql } from "drizzle-orm";
 import { z } from "zod";
-import { PG_MATCH_ANCHOR } from "#/lib/sampling";
 import { getDb } from "./db.ts";
 import { asGamemodeKey, gamemodeExpr, type GamemodeKey } from "./servers.ts";
 
@@ -61,8 +60,7 @@ export const fetchMatchDurations = createServerFn({ method: "GET" })
           lag(reason_closed) over w as prev_reason,
           lag(ended_at) over w as prev_ended
         from match_segments
-        -- anchored to the newest segment, not now(): sampling ended (lib/sampling.ts)
-        where started_at > ${sql.raw(PG_MATCH_ANCHOR)} - make_interval(days => ${data.days})
+        where started_at > now() - make_interval(days => ${data.days})
           and observations >= 2
         window w as (partition by server_steamid order by started_at)
       ),
