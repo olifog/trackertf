@@ -145,8 +145,7 @@ export const BOARD_MAP: ReadonlyMap<string, BoardDef> = new Map(BOARDS.map((b) =
 
 /** shared population filter: public persona, no VAC ban, not a scored bot/outlier
  * (botness >= 0.5, see docs/botness-signals.md; NULL = unscored = included) */
-const POP =
-  "p.personaname is not null and p.vac_banned = false and coalesce(p.botness, 0) < 0.5";
+const POP = "p.personaname is not null and p.vac_banned = false and coalesce(p.botness, 0) < 0.5";
 
 /**
  * Full SELECT (steamid, value) for one board, ordered best-first with a
@@ -322,6 +321,169 @@ export function rankMetaSelectSql(fromTable: string): string {
     (h) => `count(*) filter (where playtime >= ${h * 3600})::int as ph_${h}h`,
   ).join(", ");
   return `select scope, count(*)::int as p_total, ${phs} from ${fromTable} group by scope`;
+}
+
+/**
+ * ---------------------------------------------------------------------------
+ * Leaderboards DERIVED from a freshly built rank_pop/rank_meta (analyser).
+ *
+ * rank_pop already holds every board's value inputs and exact rank() per
+ * (player, scope), so the top-100 boards + participant counts no longer need
+ * the ~361 per-board scans of player_class_stats ⋈ players (boardSelectSql /
+ * boardCountSql, ~450s per pass on the Dec 2026 corpus).
+ *
+ * Exactness vs boardSelectSql: boards order by the value CAST TO REAL, then
+ * steamid. rank() orders by the exact (bigint/numeric) value, and distinct
+ * exact values can collapse to the same real (damage totals > 2^24, hour
+ * totals), so rank alone can't pick the top 100. Instead candidates are every
+ * row with rank <= LEADERBOARD_CUSHION; the real-cast + steamid order is
+ * applied to those. This is exact whenever the lowest candidate's real value
+ * is strictly below the 100th row's (non-candidates have strictly smaller
+ * exact values, hence real values <= the lowest candidate's); boards failing
+ * that check are recomputed with leaderboardFallbackSql. See
+ * leaderboardCushionFailSql.
+ * ---------------------------------------------------------------------------
+ */
+
+export const LEADERBOARD_SIZE = 100;
+export const LEADERBOARD_CUSHION = 300;
+
+interface RankPopBoardSpec {
+  /** rank_pop scope: -1 hours, 0 overall, 1..9 class */
+  scope: number;
+  /** rank column that defines board membership (NULL = not on the board) */
+  rankCol: string;
+  /** value expression over a rank_pop row aliased `r` — identical (after the
+   * real cast) to boardSelectSql's value for the same player */
+  valueExpr: string;
+  /** rank_meta column holding the board's participant count */
+  metaCol: string;
+}
+
+function rankPopBoardSpec(def: BoardDef): RankPopBoardSpec {
+  if (def.metric === "hours") {
+    // rank_pop scope -1 stores tf2_minutes*60 in `playtime`; /60 is exact
+    // integer division back to tf2_minutes, matching (tf2_minutes / 60.0)
+    return {
+      scope: -1,
+      rankCol: "rt_playtime",
+      valueExpr: "((r.playtime / 60) / 60.0)::real",
+      metaCol: "p_total",
+    };
+  }
+  const scope = def.scope === "overall" ? 0 : def.scope;
+  const m = def.metric;
+  if (def.kind === "total") {
+    return {
+      scope,
+      rankCol: `rt_${m}`,
+      valueExpr: m === "playtime" ? "(r.playtime / 3600.0)::real" : `(r.${m})::real`,
+      metaCol: "p_total",
+    };
+  }
+  return {
+    scope,
+    rankCol: `rh_${m}_${def.minRateHours}h`,
+    valueExpr: `(r.${m} * 3600.0 / r.playtime)::real`,
+    metaCol: `ph_${def.minRateHours}h`,
+  };
+}
+
+const sqlStr = (s: string) => `'${s.replace(/'/g, "''")}'`;
+
+/**
+ * Ranked leaderboard candidates from a rank_pop-shaped table:
+ * (board_key, steamid, v, rn), rn = row_number() by (v desc, steamid) within
+ * the board, for every row whose exact rank <= cushion. One scan of the table:
+ * rows are pre-filtered on least(rank columns), then un-pivoted per board.
+ */
+export function leaderboardRankedSql(popTable: string, cushion = LEADERBOARD_CUSHION): string {
+  const specs = BOARDS.map((b) => ({ key: b.key, ...rankPopBoardSpec(b) }));
+  const scopes = [...new Set(specs.map((s) => s.scope))];
+  // pre-filter on each scope's OWN board rank columns: scope -1 carries
+  // all-zero metric columns whose rt_* ranks are 1 for everyone, so a global
+  // least() would let every hours row through
+  const prefilter = scopes
+    .map((scope) => {
+      const cols = [
+        ...new Set(specs.filter((s) => s.scope === scope).map((s) => `r.${s.rankCol}`)),
+      ];
+      return `(r.scope = ${scope} and least(${cols.join(", ")}) <= ${cushion})`;
+    })
+    .join("\n        or ");
+  // one VALUES un-pivot per scope over the (small) pre-filtered row set, so
+  // each row only evaluates its own scope's ~36 board expressions
+  const branches = scopes.map((scope) => {
+    const values = specs
+      .filter((s) => s.scope === scope)
+      .map((s) => `(${sqlStr(s.key)}, r.${s.rankCol}, ${s.valueExpr})`)
+      .join(",\n          ");
+    return `
+      select b.board_key, r.steamid, b.v
+      from pre r
+      cross join lateral (values
+          ${values}
+      ) b(board_key, rk, v)
+      where r.scope = ${scope} and b.rk <= ${cushion}`;
+  });
+  return `
+    with pre as materialized (
+      select * from ${popTable} r
+      where ${prefilter}
+    ),
+    cand as (${branches.join("\n      union all")}
+    )
+    select board_key, steamid, v,
+      row_number() over (partition by board_key order by v desc, steamid)::int as rn
+    from cand`;
+}
+
+/**
+ * Boards whose cushion was NOT provably enough (see the block comment above):
+ * >= LEADERBOARD_SIZE candidates and the lowest candidate's real value is not
+ * strictly below the 100th's. Reads the output of leaderboardRankedSql.
+ */
+export function leaderboardCushionFailSql(rankedTable: string): string {
+  return `
+    select board_key from (
+      select board_key, count(*) as n, min(v) as minv,
+        max(v) filter (where rn = ${LEADERBOARD_SIZE}) as v100
+      from ${rankedTable} group by board_key
+    ) s
+    where n >= ${LEADERBOARD_SIZE} and (v100 is null or minv is null or minv >= v100)`;
+}
+
+/** exact top-N (steamid, value) for one board straight from rank_pop — the
+ * fallback for boards failing the cushion check */
+export function leaderboardFallbackSql(
+  popTable: string,
+  def: BoardDef,
+  limit = LEADERBOARD_SIZE,
+): string {
+  const s = rankPopBoardSpec(def);
+  return `
+    select r.steamid, ${s.valueExpr} as value
+    from ${popTable} r
+    where r.scope = ${s.scope} and r.${s.rankCol} is not null
+    order by value desc, r.steamid
+    limit ${limit}`;
+}
+
+/** (board_key, participants) for every board from a rank_meta-shaped table —
+ * equal to boardCountSql's count (0 when the scope has no rows) */
+export function leaderboardMetaSelectSql(metaTable: string): string {
+  const specs = BOARDS.map((b) => ({ key: b.key, ...rankPopBoardSpec(b) }));
+  const metaCols = [...new Set(specs.map((s) => s.metaCol))];
+  const values = specs
+    .map((s) => `(${sqlStr(s.key)}, ${s.scope}, ${sqlStr(s.metaCol)})`)
+    .join(",\n      ");
+  const pick = metaCols.map((c) => `when ${sqlStr(c)} then m.${c}`).join(" ");
+  return `
+    select v.board_key, coalesce(case v.col ${pick} end, 0)::int as participants
+    from (values
+      ${values}
+    ) v(board_key, scope, col)
+    left join ${metaTable} m on m.scope = v.scope`;
 }
 
 /**

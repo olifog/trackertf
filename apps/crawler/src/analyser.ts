@@ -6,13 +6,17 @@
  */
 import { createDbFromEnv } from "@trackertf/db";
 import {
-  BOARDS,
-  boardCountSql,
-  boardSelectSql,
+  BOARD_MAP,
+  LEADERBOARD_SIZE,
+  leaderboardCushionFailSql,
+  leaderboardFallbackSql,
+  leaderboardMetaSelectSql,
+  leaderboardRankedSql,
   rankMetaSelectSql,
   rankPopSelectSql,
 } from "@trackertf/db/boards";
 import { sql } from "drizzle-orm";
+import { usageStatsStatements } from "./usageSql.ts";
 
 const db = createDbFromEnv();
 /**
@@ -23,14 +27,15 @@ const db = createDbFromEnv();
  */
 const INTERVAL_MS = 60 * 60_000;
 
-/** min lifetime minutes: everyone / 500h / 1000h / 2000h / 4000h */
-const HOURS_BUCKETS = [0, 30_000, 60_000, 120_000, 240_000] as const;
-/** min minutes played in the last 2 weeks: everyone / played / 5h / 15h */
-const ACTIVE_2WK_BUCKETS = [0, 1, 300, 900] as const;
-
-const POPULATIONS = HOURS_BUCKETS.flatMap((minutes) =>
-  ACTIVE_2WK_BUCKETS.map((active2wk) => ({ minutes, active2wk })),
-);
+/**
+ * work_mem for the analyser's heavy aggregates/sorts, set per transaction
+ * (`set local`) so nothing else on the connection inherits it. RDS default is
+ * 4MB, at which nearly every step spilled to disk (1-2GB temp per step). The
+ * analyser runs one statement at a time with <=2 parallel workers, so peak is
+ * a few hundred MB of a db.m6g.large's 8GB.
+ */
+const ANALYSER_WORK_MEM = "192MB";
+const setWorkMem = sql.raw(`set local work_mem = '${ANALYSER_WORK_MEM}'`);
 
 /**
  * Per-player "botness" float in [0,1] written to players.botness, recomputed
@@ -56,7 +61,9 @@ const POPULATIONS = HOURS_BUCKETS.flatMap((minutes) =>
  * loadout paired with any idle signal, now clears it.
  */
 async function recomputeBotness(): Promise<void> {
-  await db.execute(sql`
+  await db.transaction(async (tx) => {
+    await tx.execute(setWorkMem);
+    await tx.execute(sql`
     with class_agg as (
       select
         c.steamid,
@@ -142,133 +149,45 @@ async function recomputeBotness(): Promise<void> {
       left join stock_agg sa on sa.steamid = ca.steamid
     ) sub
     where p.steamid = sub.steamid
+      -- only write scores that changed. Compare AFTER the real cast the
+      -- column applies (sub.botness is float8), or every row looks changed.
+      -- Rewriting all ~370k scored players each pass was ~1B row updates
+      -- since Aug (71% non-HOT, each touching the trigram GIN index).
+      and p.botness is distinct from sub.botness::real
   `);
 
-  // (7) zero-gameplay idlers — the trade-bot signature the pass above can't
-  // see. The class_agg scorer only scores players WITH class stats, so a
-  // 24/7 trading bot (50k lifetime hours, stats readable but EMPTY, botness
-  // NULL = included) sailed straight onto the hours leaderboard; the top ~25
-  // hours entries were all "Witch's Bot 25/8"-style traders. If we could READ
-  // their stats (status ok/empty — NOT private, which proves nothing) and no
-  // class shows a single second of playtime, then 100h+ of tf2_minutes is
-  // pure idling: playing even one match uploads class stats. Runs AFTER the
-  // main update so all-zero-playtime rows (which class_agg scores ~0) are
-  // overwritten with the hard flag.
-  await db.execute(sql`
+    // (7) zero-gameplay idlers — the trade-bot signature the pass above can't
+    // see. The class_agg scorer only scores players WITH class stats, so a
+    // 24/7 trading bot (50k lifetime hours, stats readable but EMPTY, botness
+    // NULL = included) sailed straight onto the hours leaderboard; the top ~25
+    // hours entries were all "Witch's Bot 25/8"-style traders. If we could READ
+    // their stats (status ok/empty — NOT private, which proves nothing) and no
+    // class shows a single second of playtime, then 100h+ of tf2_minutes is
+    // pure idling: playing even one match uploads class stats. Runs AFTER the
+    // main update so all-zero-playtime rows (which class_agg scores ~0) are
+    // overwritten with the hard flag.
+    await tx.execute(sql`
     update players p set botness = 1.0
     where coalesce(p.tf2_minutes, 0) >= 6000
+      and p.botness is distinct from 1
       and p.stats_status in ('ok', 'empty')
       and not exists (
         select 1 from player_class_stats c
         where c.steamid = p.steamid and c.playtime_seconds > 0
       )
   `);
+  });
 }
 
+/** usage_stats for all 20 populations from ONE scan of equipped_items
+ * (usageSql.ts); delete+insert in one tx so readers keep the previous
+ * snapshot until commit */
 async function recompute(): Promise<void> {
   await db.transaction(async (tx) => {
+    await tx.execute(setWorkMem);
     await tx.execute(sql`delete from usage_stats`);
-    for (const pop of POPULATIONS) {
-      await tx.execute(sql`
-        with pop as (
-          select p.steamid from players p
-          where p.items_status = 'ok'
-            and coalesce(p.tf2_minutes_2wk, 0) >= ${pop.active2wk}
-            -- inclusive: the UI labels these buckets "All" / "500h+" / ... and
-            -- the active-2wk filter above is >=, so a player at exactly the
-            -- threshold belongs in the bucket (was > , which dropped them)
-            and coalesce(p.tf2_minutes, 0) >= ${pop.minutes}
-            and coalesce(p.botness, 0) < 0.5
-        ),
-        total as (select count(*)::int n from pop),
-        pan_group as (
-          -- the all-class stock-stat melee family (Frying Pan et al.)
-          select coalesce(reskin_group, 264) gid from item_schema where defindex = 264
-        ),
-        eq as (
-          select e.steamid, e.class_num, e.slot, e.defindex as raw_defindex,
-                 coalesce(s.reskin_group, e.defindex) as gid,
-                 -- class-specific merge id: pan-family folds into the class's
-                 -- stock melee (for a scout, a Pan IS a Bat). Any-class rollups
-                 -- keep the family separate to avoid cross-class collapse.
-                 case when coalesce(s.reskin_group, e.defindex) = (select gid from pan_group)
-                   then case e.class_num
-                     when 1 then 0 when 4 then 1 when 7 then 2 when 2 then 3 when 8 then 4
-                     when 6 then 5 when 3 then 6 when 9 then 7 when 5 then 8
-                     else coalesce(s.reskin_group, e.defindex) end
-                   else coalesce(s.reskin_group, e.defindex) end as cgid
-          from equipped_items e
-          join pop using (steamid)
-          left join item_schema s on s.defindex = e.defindex
-        ),
-        counts_raw as (
-          select class_num, slot, raw_defindex d, count(*)::int c from eq group by 1, 2, 3
-        ),
-        counts_global as (select class_num, slot, gid d, count(*)::int c from eq group by 1, 2, 3),
-        counts_class as (select class_num, slot, cgid d, count(*)::int c from eq group by 1, 2, 3),
-        rollups as (
-          select false merged, class_num, slot, d as defindex, c from counts_raw
-          union all
-          select false, -1, slot, d, sum(c)::int from counts_raw group by slot, d
-          union all
-          select false, class_num, -1, d, sum(c)::int from counts_raw group by class_num, d
-          union all
-          select false, -1, -1, d, sum(c)::int from counts_raw group by d
-          union all
-          select true, class_num, slot, d, c from counts_class
-          union all
-          select true, class_num, -1, d, sum(c)::int from counts_class group by class_num, d
-          union all
-          select true, -1, slot, d, sum(c)::int from counts_global group by slot, d
-          union all
-          select true, -1, -1, d, sum(c)::int from counts_global group by d
-        ),
-        -- class=Any denominators: per-item class count, and for merged groups
-        -- the UNION of classes across members (engineer+spy builders etc.)
-        own_classes as (
-          select s.defindex, greatest(count(distinct c.c), 1)::int n
-          from item_schema s cross join lateral unnest(s.used_by_classes) c(c)
-          group by s.defindex
-        ),
-        group_classes as (
-          select coalesce(s.reskin_group, s.defindex) gid, greatest(count(distinct c.c), 1)::int n
-          from item_schema s cross join lateral unnest(s.used_by_classes) c(c)
-          group by 1
-        ),
-        -- slot-specific denominators: Panic Attack in the primary slot is an
-        -- engineer-only opportunity even though 4 classes own the item
-        own_slot as (
-          select defindex, slot, count(*)::int n from item_class_slots group by 1, 2
-        ),
-        group_slot as (
-          select coalesce(s.reskin_group, ics.defindex) gid, ics.slot,
-                 count(distinct ics.class_num)::int n
-          from item_class_slots ics
-          join item_schema s on s.defindex = ics.defindex
-          group by 1, 2
-        )
-        insert into usage_stats
-          (defindex, class_num, slot, active_minutes_2wk, minutes_threshold, merge_reskins,
-           usage, count, sample_size, computed_at)
-        select
-          r.defindex, r.class_num, r.slot, ${pop.active2wk}, ${pop.minutes}, r.merged,
-          -- class=Any divides by per-class equip opportunities (old styletf
-          -- semantics); slot-specific rows use slot-specific class counts
-          r.c::real / (t.n * case
-            when r.class_num <> -1 then 1
-            when r.slot = -1 then coalesce(case when r.merged then g.n else o.n end, 9)
-            else coalesce(
-              case when r.merged then gs.n else os.n end,
-              case when r.merged then g.n else o.n end, 9) end),
-          r.c, t.n, now()
-        from rollups r
-        cross join total t
-        left join own_classes o on o.defindex = r.defindex
-        left join group_classes g on g.gid = r.defindex
-        left join own_slot os on os.defindex = r.defindex and os.slot = r.slot
-        left join group_slot gs on gs.gid = r.defindex and gs.slot = r.slot
-        where t.n > 0
-      `);
+    for (const stmt of usageStatsStatements("usage_stats")) {
+      await tx.execute(sql.raw(stmt));
     }
   });
 }
@@ -304,6 +223,7 @@ async function recordUsageHistory(): Promise<void> {
  * apps/web item.ts; the UI labels them "median"). */
 async function recomputeWeaponStats(): Promise<void> {
   await db.transaction(async (tx) => {
+    await tx.execute(setWorkMem);
     await tx.execute(sql`delete from weapon_class_stats`);
     await tx.execute(sql`
       insert into weapon_class_stats
@@ -353,34 +273,46 @@ async function recomputeItemQualityCounts(): Promise<void> {
 }
 
 /**
- * top-100 per board across the whole metric × scope × kind × threshold grid
- * (boards.ts), plus per-board participant counts (percentile denominators)
- * into leaderboard_meta. Counts are identical for every metric in a
- * (scope, kind, threshold) cell, so they're cached on the count SQL text.
+ * top-100 per board + per-board participant counts (percentile denominators),
+ * DERIVED from the freshly built rank_pop_next/rank_meta_next instead of ~361
+ * per-board scans of player_class_stats ⋈ players (see the exactness note
+ * above leaderboardRankedSql in boards.ts). Boards whose rank cushion can't
+ * prove the real-cast top 100 are recomputed exactly from rank_pop_next.
  */
-async function recomputeLeaderboards(): Promise<void> {
+async function recomputeLeaderboards(popTable: string, metaTable: string): Promise<void> {
   await db.transaction(async (tx) => {
+    await tx.execute(setWorkMem);
+    await tx.execute(
+      sql.raw(`create temp table _lb_ranked on commit drop as ${leaderboardRankedSql(popTable)}`),
+    );
+    const failed = (
+      (await tx.execute(sql.raw(leaderboardCushionFailSql("_lb_ranked")))) as unknown as {
+        board_key: string;
+      }[]
+    ).map((r) => r.board_key);
     await tx.execute(sql`delete from leaderboard_entries`);
     await tx.execute(sql`delete from leaderboard_meta`);
-    const countCache = new Map<string, number>();
-    for (const board of BOARDS) {
+    await tx.execute(sql`
+      insert into leaderboard_entries (board_key, rank, steamid, value)
+      select board_key, rn, steamid, v from _lb_ranked
+      where rn <= ${LEADERBOARD_SIZE}
+        and board_key <> all(${`{${failed.join(",")}}`}::text[])
+    `);
+    for (const key of failed) {
+      const board = BOARD_MAP.get(key);
+      if (!board) continue;
       await tx.execute(sql`
         insert into leaderboard_entries (board_key, rank, steamid, value)
-        select ${board.key}, row_number() over (order by t.value desc, t.steamid), t.steamid, t.value
-        from (${sql.raw(boardSelectSql(board, 100))}) t
-      `);
-      const countSql = boardCountSql(board);
-      let participants = countCache.get(countSql);
-      if (participants === undefined) {
-        const rows = (await tx.execute(sql.raw(countSql))) as unknown as { n: number }[];
-        participants = rows[0]?.n ?? 0;
-        countCache.set(countSql, participants);
-      }
-      await tx.execute(sql`
-        insert into leaderboard_meta (board_key, participants)
-        values (${board.key}, ${participants})
+        select ${key}, row_number() over (order by t.value desc, t.steamid), t.steamid, t.value
+        from (${sql.raw(leaderboardFallbackSql(popTable, board))}) t
       `);
     }
+    if (failed.length > 0) console.log(`leaderboards: ${failed.length} boards via exact fallback`);
+    await tx.execute(
+      sql.raw(
+        `insert into leaderboard_meta (board_key, participants) ${leaderboardMetaSelectSql(metaTable)}`,
+      ),
+    );
   });
 }
 
@@ -406,6 +338,8 @@ async function recomputeRankPop(): Promise<void> {
   await db.execute(sql.raw("create index on rank_pop_next (steamid)"));
   await db.execute(sql.raw(`create table rank_meta_next as ${rankMetaSelectSql("rank_pop_next")}`));
   await db.execute(sql.raw("analyze rank_pop_next"));
+  // leaderboards come straight out of the staging tables, same snapshot
+  await recomputeLeaderboards("rank_pop_next", "rank_meta_next");
   await db.transaction(async (tx) => {
     await tx.execute(sql.raw("drop table if exists rank_pop, rank_meta"));
     await tx.execute(sql.raw("alter table rank_pop_next rename to rank_pop"));
@@ -424,7 +358,7 @@ async function main(): Promise<void> {
       await recordUsageHistory();
       await recomputeWeaponStats();
       await recomputeItemQualityCounts();
-      await recomputeLeaderboards();
+      // also rebuilds leaderboard_entries/meta from the new rank tables
       await recomputeRankPop();
       console.log(
         `botness + usage_stats (+ history) + weapon_class_stats + item_quality_counts + leaderboard_entries + rank_pop recomputed in ${Date.now() - start}ms`,
