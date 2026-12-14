@@ -20,13 +20,49 @@
  * Everything is idempotent (upsert / delete+insert) and scoped to a trailing
  * window so it self-heals as attributions improve and snapshots accrue. Bounds
  * are logged so truncation is never silent.
+ *
+ * INCREMENTAL (Dec 2026): a window is a pure function of its two endpoint
+ * snapshots (immutable: the crawler inserts with on-conflict-do-nothing) and
+ * the player's attributed segments (insert-only: attributeParticipants only
+ * scores participants WITHOUT an attribution). So a player's windows can only
+ * change when (a) they gain a snapshot newer than their latest window, or (b)
+ * they gain an attribution. Each pass recomputes exactly those players (all of
+ * their pairs, same code as before); a full recompute still runs on start and
+ * every FULL_RECOMPUTE_EVERY_MS as a safety net. Writes skip unchanged rows.
+ * Previously every pass recomputed ~17k players / ~97k windows, of which
+ * ~99.8% were byte-identical rewrites.
  */
 import { createDbFromEnv, schema } from "@trackertf/db";
+import { SQL as BunSQL } from "bun";
+import { type SQL, sql } from "drizzle-orm";
 import { type ClassStatsRow, parseClassStats } from "./parse.ts";
-import { sql } from "drizzle-orm";
 
 const db = createDbFromEnv();
 const INTERVAL_MS = 15 * 60_000;
+/**
+ * Bulk snapshot reads use Bun's native SQL client, NOT postgres.js: under Bun,
+ * postgres.js 3.x retains every result row (~90MB per 1M rows, see syncer.ts).
+ * A full recompute reads ~115k snapshots (~1GB of jsonb); through postgres.js
+ * that is the likely source of the attributor's ~4.8GB RSS.
+ */
+const DATABASE_URL = process.env["DATABASE_URL"];
+if (!DATABASE_URL) throw new Error("DATABASE_URL is not set");
+const bulk = new BunSQL(DATABASE_URL, { prepare: false, max: 2 });
+/** recompute every eligible player's windows this often regardless of changes */
+const FULL_RECOMPUTE_EVERY_MS = 24 * 60 * 60_000;
+/** players whose snapshots + segments are fetched per read round trip */
+const PLAYERS_PER_READ = 200;
+/** stat_windows rows per write statement (13 params/row, well under 65535) */
+const ROWS_PER_WRITE = 1000;
+/** compute + compare only, never write (verification): ATTRIBUTOR_DRY_RUN=1 */
+const DRY_RUN = process.env["ATTRIBUTOR_DRY_RUN"] === "1";
+/** dry-run only: passes to run through the REAL pass() control flow (pass 1
+ * full, then incremental off the in-memory watermark), then exit */
+const DRY_RUN_PASSES = Math.max(1, Number(process.env["ATTRIBUTOR_DRY_RUN_PASSES"] ?? 1));
+/** dry-run only: sleep between passes (stands in for INTERVAL_MS) */
+const DRY_RUN_SLEEP_MS = Number(process.env["ATTRIBUTOR_DRY_RUN_SLEEP_MS"] ?? 120_000);
+/** safety margin on the attribution watermark (JS vs DB clock, in-flight tx) */
+const ATTRIBUTION_WATERMARK_MARGIN_MS = 5 * 60_000;
 
 /** only attribute participants from segments started within this window */
 const ATTRIBUTE_LOOKBACK_DAYS = 14;
@@ -294,147 +330,329 @@ const setsEqual = (a: Set<string>, b: Set<string>): boolean =>
 const posDelta = (cur: number | undefined, prev: number | undefined): number =>
   Math.max(0, (cur ?? 0) - (prev ?? 0));
 
+interface WindowRow {
+  steamid: string;
+  /** epoch ms */
+  startedAt: number;
+  /** epoch ms */
+  endedAt: number;
+  playtimeDeltaSec: number;
+  reset: boolean;
+  uploadLag: boolean;
+  pureMap: boolean;
+  pureClass: boolean;
+  map: string | null;
+  classDeltas: Record<string, number>;
+  statDeltas: Record<string, Record<string, number>>;
+  loadout: Triple[] | null;
+  loadoutStable: boolean;
+}
+
 /**
- * Build/refresh stat_windows over the trailing WINDOW_LOOKBACK_DAYS. Scoped to
- * ALL active players with consecutive snapshot pairs (not just attributed ones)
- * so window_perf covers the full corpus — an un-attributed player's window
- * simply carries no map (pure_map stays false), leaving map_class_playtime, which
- * only sums pure-map windows, unaffected. Per-map attribution still needs
- * segment_attributions; those are fetched per player and are empty for
- * un-attributed players.
+ * Every consecutive-snapshot window for one player (snaps ascending). Pure;
+ * identical logic to the pre-incremental per-row upsert loop.
  */
-async function buildStatWindows(): Promise<void> {
-  const players = (await db.execute(sql`
+function windowsForPlayer(steamid: string, snaps: Snap[], segs: AttrSeg[]): WindowRow[] {
+  const out: WindowRow[] = [];
+  for (let i = 1; i < snaps.length; i++) {
+    const prev = snaps[i - 1];
+    const cur = snaps[i];
+    if (!prev || !cur) continue;
+
+    const classDeltas: Record<string, number> = {};
+    const statDeltas: Record<string, Record<string, number>> = {};
+    let reset = false;
+    let positiveClasses = 0;
+    let playtimeDeltaSec = 0;
+    // loadout is "stable" only if both endpoints captured it AND every moved
+    // class ran the same slot<=6 weapons at both ends
+    let loadoutStable = prev.loadout !== null && cur.loadout !== null;
+    for (let cn = 1; cn <= 9; cn++) {
+      const prevStats = prev.classStats.get(cn);
+      const curStats = cur.classStats.get(cn);
+      const delta = (curStats?.playtimeSeconds ?? 0) - (prevStats?.playtimeSeconds ?? 0);
+      if (delta < 0) reset = true;
+      if (delta > 0) {
+        classDeltas[String(cn)] = delta;
+        positiveClasses += 1;
+        playtimeDeltaSec += delta;
+        // other accum stats gained by this moved class (positive-only guard)
+        statDeltas[String(cn)] = {
+          kills: posDelta(curStats?.kills, prevStats?.kills),
+          assists: posDelta(curStats?.killAssists, prevStats?.killAssists),
+          damage: posDelta(curStats?.damageDealt, prevStats?.damageDealt),
+          points: posDelta(curStats?.pointsScored, prevStats?.pointsScored),
+          dominations: posDelta(curStats?.dominations, prevStats?.dominations),
+          captures: posDelta(curStats?.captures, prevStats?.captures),
+          defenses: posDelta(curStats?.defenses, prevStats?.defenses),
+        };
+        if (loadoutStable && prev.loadout && cur.loadout) {
+          const a = weaponSlotKeys(prev.loadout, cn);
+          const b = weaponSlotKeys(cur.loadout, cn);
+          if (!setsEqual(a, b)) loadoutStable = false;
+        }
+      }
+    }
+    // END snapshot's loadout, null unless both endpoints captured one
+    const loadout = prev.loadout !== null && cur.loadout !== null ? cur.loadout : null;
+
+    // pure-map: attributed segments overlapping [prev, cur) span exactly one map
+    const winStart = prev.fetchedAt.getTime() / 1000;
+    const winEnd = cur.fetchedAt.getTime() / 1000;
+    const maps = new Set<string>();
+    for (const sg of segs) {
+      if (sg.startedAt < winEnd && sg.endedAt > winStart) maps.add(sg.map);
+    }
+    const pureMap = maps.size === 1;
+    const map = pureMap ? [...maps][0]! : null;
+
+    out.push({
+      steamid,
+      startedAt: prev.fetchedAt.getTime(),
+      endedAt: cur.fetchedAt.getTime(),
+      playtimeDeltaSec,
+      reset,
+      uploadLag: !reset && playtimeDeltaSec === 0,
+      pureMap,
+      pureClass: positiveClasses === 1,
+      map,
+      classDeltas,
+      statDeltas,
+      loadout,
+      loadoutStable,
+    });
+  }
+  return out;
+}
+
+/** jsonb may arrive parsed or as text depending on the driver */
+const asJson = (v: unknown): unknown => (typeof v === "string" ? JSON.parse(v) : v);
+
+/** comma-joined steamids for `in (select unnest(string_to_array($1, ',')))`;
+ * steamids are digit strings, so no escaping is needed */
+const idList = (ids: string[]): string => ids.join(",");
+
+/** snapshots (ascending) + attributed segments for a group of players */
+async function loadPlayers(
+  ids: string[],
+): Promise<{ snaps: Map<string, Snap[]>; segs: Map<string, AttrSeg[]> }> {
+  const snapRows = (await bulk.unsafe(
+    `select steamid, (extract(epoch from fetched_at) * 1000)::float8 as ms, payload, loadout
+     from player_stat_snapshots
+     where steamid in (select unnest(string_to_array($1, ',')))
+       and fetched_at > now() - make_interval(days => ${WINDOW_LOOKBACK_DAYS})
+     order by steamid, fetched_at asc`,
+    [idList(ids)],
+  )) as { steamid: string; ms: number | string; payload: unknown; loadout: unknown }[];
+  const snaps = new Map<string, Snap[]>();
+  for (const r of snapRows) {
+    let list = snaps.get(r.steamid);
+    if (!list) {
+      list = [];
+      snaps.set(r.steamid, list);
+    }
+    list.push({
+      fetchedAt: new Date(Number(r.ms)),
+      classStats: classStatsFromPayload(asJson(r.payload)),
+      loadout: parseLoadout(asJson(r.loadout)),
+    });
+  }
+
+  const segRows = (await bulk.unsafe(
+    `select sa.steamid, extract(epoch from ms.started_at)::float8 as s,
+            extract(epoch from ms.ended_at)::float8 as e, ms.map
+     from segment_attributions sa
+     join match_segments ms on ms.id = sa.segment_id
+     where sa.steamid in (select unnest(string_to_array($1, ',')))`,
+    [idList(ids)],
+  )) as { steamid: string; s: number | string; e: number | string; map: string }[];
+  const segs = new Map<string, AttrSeg[]>();
+  for (const r of segRows) {
+    let list = segs.get(r.steamid);
+    if (!list) {
+      list = [];
+      segs.set(r.steamid, list);
+    }
+    list.push({ startedAt: num(r.s), endedAt: num(r.e), map: String(r.map) });
+  }
+  return { snaps, segs };
+}
+
+/** VALUES list for a batch of window rows (explicit casts fix the types) */
+function valuesSql(rows: WindowRow[]): SQL {
+  return sql.join(
+    rows.map(
+      (r) => sql`(${r.steamid}::text,
+        to_timestamp(${r.startedAt}::float8 / 1000), to_timestamp(${r.endedAt}::float8 / 1000),
+        ${r.playtimeDeltaSec}::int, ${r.reset}::boolean, ${r.uploadLag}::boolean,
+        ${r.pureMap}::boolean, ${r.pureClass}::boolean, ${r.map}::text,
+        ${JSON.stringify(r.classDeltas)}::jsonb, ${JSON.stringify(r.statDeltas)}::jsonb,
+        ${r.loadout === null ? null : JSON.stringify(r.loadout)}::jsonb, ${r.loadoutStable}::boolean)`,
+    ),
+    sql`, `,
+  );
+}
+
+const V_COLS = sql`v(steamid, started_at, ended_at, playtime_delta_sec, reset, upload_lag,
+  pure_map, pure_class, map, class_deltas, stat_deltas, loadout, loadout_stable)`;
+
+/** content columns compared to decide whether a row actually changed */
+const W_CONTENT = sql`(w.playtime_delta_sec, w.reset, w.upload_lag, w.pure_map, w.pure_class,
+  w.map, w.class_deltas, w.stat_deltas, w.loadout, w.loadout_stable)`;
+const V_CONTENT = sql`(v.playtime_delta_sec, v.reset, v.upload_lag, v.pure_map, v.pure_class,
+  v.map, v.class_deltas, v.stat_deltas, v.loadout, v.loadout_stable)`;
+
+interface WriteResult {
+  inserted: number;
+  updated: number;
+  /** a written row can move map_class_playtime: a new pure-map row, or an
+   * update (which may have changed a previously pure-map row) */
+  affectsMap: boolean;
+}
+
+/**
+ * Upsert one batch, rewriting only rows whose content changed. In DRY_RUN the
+ * same VALUES are compared against stat_windows instead (read-only).
+ */
+async function writeWindows(rows: WindowRow[]): Promise<WriteResult> {
+  if (rows.length === 0) return { inserted: 0, updated: 0, affectsMap: false };
+  if (DRY_RUN) {
+    const [r] = (await db.execute(sql`
+      select count(*) filter (where w.id is null)::int as inserted,
+             count(*) filter (where w.id is not null
+               and ${W_CONTENT} is distinct from ${V_CONTENT})::int as updated,
+             coalesce(bool_or((w.id is null and v.pure_map)
+               or (w.id is not null and ${W_CONTENT} is distinct from ${V_CONTENT})), false)
+               as affects_map
+      from (values ${valuesSql(rows)}) as ${V_COLS}
+      left join stat_windows w
+        on w.steamid = v.steamid and w.started_at = v.started_at and w.ended_at = v.ended_at
+    `)) as unknown as { inserted: number; updated: number; affects_map: boolean }[];
+    return {
+      inserted: Number(r?.inserted ?? 0),
+      updated: Number(r?.updated ?? 0),
+      affectsMap: r?.affects_map === true,
+    };
+  }
+  const ret = (await db.execute(sql`
+    insert into stat_windows
+      (steamid, started_at, ended_at, playtime_delta_sec, reset, upload_lag, pure_map,
+       pure_class, map, class_deltas, stat_deltas, loadout, loadout_stable, computed_at)
+    select v.*, now() from (values ${valuesSql(rows)}) as ${V_COLS}
+    on conflict (steamid, started_at, ended_at) do update set
+      playtime_delta_sec = excluded.playtime_delta_sec, reset = excluded.reset,
+      upload_lag = excluded.upload_lag, pure_map = excluded.pure_map,
+      pure_class = excluded.pure_class, map = excluded.map,
+      class_deltas = excluded.class_deltas, stat_deltas = excluded.stat_deltas,
+      loadout = excluded.loadout, loadout_stable = excluded.loadout_stable,
+      computed_at = excluded.computed_at
+    where (stat_windows.playtime_delta_sec, stat_windows.reset, stat_windows.upload_lag,
+           stat_windows.pure_map, stat_windows.pure_class, stat_windows.map,
+           stat_windows.class_deltas, stat_windows.stat_deltas, stat_windows.loadout,
+           stat_windows.loadout_stable)
+      is distinct from
+          (excluded.playtime_delta_sec, excluded.reset, excluded.upload_lag,
+           excluded.pure_map, excluded.pure_class, excluded.map,
+           excluded.class_deltas, excluded.stat_deltas, excluded.loadout,
+           excluded.loadout_stable)
+    returning (xmax = 0) as inserted, pure_map
+  `)) as unknown as { inserted: boolean; pure_map: boolean }[];
+  let inserted = 0;
+  let affectsMap = false;
+  for (const r of ret) {
+    if (r.inserted) inserted += 1;
+    if (r.pure_map || !r.inserted) affectsMap = true;
+  }
+  return { inserted, updated: ret.length - inserted, affectsMap };
+}
+
+/** players with >=2 snapshots in the lookback (the old every-pass set) */
+async function allEligiblePlayers(): Promise<string[]> {
+  const rows = (await bulk.unsafe(`
     select steamid
     from player_stat_snapshots
     where fetched_at > now() - make_interval(days => ${WINDOW_LOOKBACK_DAYS})
     group by steamid
     having count(*) >= 2
-  `)) as unknown as { steamid: string }[];
+  `)) as { steamid: string }[];
+  return rows.map((r) => r.steamid);
+}
 
-  let windows = 0;
-  for (const { steamid } of players) {
-    const snapRows = (await db.execute(sql`
-      select fetched_at, payload, loadout
+/**
+ * Players whose windows can have changed: a snapshot newer than their latest
+ * stat window (data-derived, so restart-safe and immune to fetched_at-vs-commit
+ * races), or an attribution written since `attributedSince`.
+ */
+async function changedPlayers(attributedSince: Date): Promise<string[]> {
+  const rows = (await bulk.unsafe(
+    `
+    select t.steamid
+    from (
+      select steamid, max(fetched_at) as mf
       from player_stat_snapshots
-      where steamid = ${steamid}
-        and fetched_at > now() - make_interval(days => ${WINDOW_LOOKBACK_DAYS})
-      order by fetched_at asc
-    `)) as unknown as { fetched_at: string | Date; payload: unknown; loadout: unknown }[];
-    if (snapRows.length < 2) continue;
+      where fetched_at > now() - make_interval(days => ${WINDOW_LOOKBACK_DAYS})
+      group by steamid
+      having count(*) >= 2
+    ) t
+    left join lateral (
+      select max(w.ended_at) as me from stat_windows w where w.steamid = t.steamid
+    ) w on true
+    where w.me is null or t.mf > w.me
+    union
+    select distinct sa.steamid
+    from segment_attributions sa
+    where sa.computed_at > $1::timestamptz
+  `,
+    [attributedSince.toISOString()],
+  )) as { steamid: string }[];
+  return rows.map((r) => r.steamid);
+}
 
-    const snaps: Snap[] = snapRows.map((r) => ({
-      fetchedAt: new Date(r.fetched_at),
-      classStats: classStatsFromPayload(r.payload),
-      loadout: parseLoadout(r.loadout),
-    }));
+interface BuildResult {
+  players: number;
+  windows: number;
+  inserted: number;
+  updated: number;
+}
 
-    // attributed segments for this player, to decide pure-map per window
-    const segRows = (await db.execute(sql`
-      select extract(epoch from ms.started_at) as s, extract(epoch from ms.ended_at) as e, ms.map
-      from segment_attributions sa
-      join match_segments ms on ms.id = sa.segment_id
-      where sa.steamid = ${steamid}
-    `)) as unknown as { s: string | number; e: string | number; map: string }[];
-    const segs: AttrSeg[] = segRows.map((r) => ({
-      startedAt: num(r.s),
-      endedAt: num(r.e),
-      map: String(r.map),
-    }));
-
-    for (let i = 1; i < snaps.length; i++) {
-      const prev = snaps[i - 1];
-      const cur = snaps[i];
-      if (!prev || !cur) continue;
-
-      const classDeltas: Record<string, number> = {};
-      const statDeltas: Record<string, Record<string, number>> = {};
-      let reset = false;
-      let positiveClasses = 0;
-      let playtimeDeltaSec = 0;
-      // loadout is "stable" only if both endpoints captured it AND every moved
-      // class ran the same slot<=6 weapons at both ends
-      let loadoutStable = prev.loadout !== null && cur.loadout !== null;
-      for (let cn = 1; cn <= 9; cn++) {
-        const prevStats = prev.classStats.get(cn);
-        const curStats = cur.classStats.get(cn);
-        const delta = (curStats?.playtimeSeconds ?? 0) - (prevStats?.playtimeSeconds ?? 0);
-        if (delta < 0) reset = true;
-        if (delta > 0) {
-          classDeltas[String(cn)] = delta;
-          positiveClasses += 1;
-          playtimeDeltaSec += delta;
-          // other accum stats gained by this moved class (positive-only guard)
-          statDeltas[String(cn)] = {
-            kills: posDelta(curStats?.kills, prevStats?.kills),
-            assists: posDelta(curStats?.killAssists, prevStats?.killAssists),
-            damage: posDelta(curStats?.damageDealt, prevStats?.damageDealt),
-            points: posDelta(curStats?.pointsScored, prevStats?.pointsScored),
-            dominations: posDelta(curStats?.dominations, prevStats?.dominations),
-            captures: posDelta(curStats?.captures, prevStats?.captures),
-            defenses: posDelta(curStats?.defenses, prevStats?.defenses),
-          };
-          if (loadoutStable && prev.loadout && cur.loadout) {
-            const a = weaponSlotKeys(prev.loadout, cn);
-            const b = weaponSlotKeys(cur.loadout, cn);
-            if (!setsEqual(a, b)) loadoutStable = false;
-          }
-        }
-      }
-      // END snapshot's loadout, null unless both endpoints captured one
-      const loadout = prev.loadout !== null && cur.loadout !== null ? cur.loadout : null;
-
-      // pure-map: attributed segments overlapping [prev, cur) span exactly one map
-      const winStart = prev.fetchedAt.getTime() / 1000;
-      const winEnd = cur.fetchedAt.getTime() / 1000;
-      const maps = new Set<string>();
-      for (const s of segs) {
-        if (s.startedAt < winEnd && s.endedAt > winStart) maps.add(s.map);
-      }
-      const pureMap = maps.size === 1;
-      const map = pureMap ? [...maps][0]! : null;
-
-      await db
-        .insert(schema.statWindows)
-        .values({
-          steamid,
-          startedAt: prev.fetchedAt,
-          endedAt: cur.fetchedAt,
-          playtimeDeltaSec,
-          reset,
-          uploadLag: !reset && playtimeDeltaSec === 0,
-          pureMap,
-          pureClass: positiveClasses === 1,
-          map,
-          classDeltas,
-          statDeltas,
-          loadout,
-          loadoutStable,
-        })
-        .onConflictDoUpdate({
-          target: [
-            schema.statWindows.steamid,
-            schema.statWindows.startedAt,
-            schema.statWindows.endedAt,
-          ],
-          set: {
-            playtimeDeltaSec,
-            reset,
-            uploadLag: !reset && playtimeDeltaSec === 0,
-            pureMap,
-            pureClass: positiveClasses === 1,
-            map,
-            classDeltas,
-            statDeltas,
-            loadout,
-            loadoutStable,
-            computedAt: new Date(),
-          },
-        });
-      windows += 1;
+/**
+ * Build/refresh stat_windows over the trailing WINDOW_LOOKBACK_DAYS for the
+ * given players. A full pass covers ALL active players (not just attributed
+ * ones) so window_perf covers the corpus; an un-attributed player's window just
+ * carries no map. Each player's windows go out in ONE statement, so a player is
+ * never half-written, which keeps the "newer than latest window" test exact.
+ */
+async function buildStatWindows(steamids: string[], label: string): Promise<BuildResult> {
+  const res: BuildResult = { players: steamids.length, windows: 0, inserted: 0, updated: 0 };
+  let batch: WindowRow[] = [];
+  const flush = async () => {
+    const w = await writeWindows(batch);
+    res.inserted += w.inserted;
+    res.updated += w.updated;
+    // set immediately so a later failure in this pass still forces a rebuild
+    if (w.affectsMap) mapDirty = true;
+    batch = [];
+  };
+  for (let i = 0; i < steamids.length; i += PLAYERS_PER_READ) {
+    const ids = steamids.slice(i, i + PLAYERS_PER_READ);
+    const { snaps, segs } = await loadPlayers(ids);
+    for (const steamid of ids) {
+      const ps = snaps.get(steamid);
+      if (!ps || ps.length < 2) continue;
+      const rows = windowsForPlayer(steamid, ps, segs.get(steamid) ?? []);
+      // flush BEFORE a player that would overflow the batch: players never split
+      if (batch.length > 0 && batch.length + rows.length > ROWS_PER_WRITE) await flush();
+      batch.push(...rows);
+      res.windows += rows.length;
     }
   }
-  console.log(`attributor: built/refreshed ${windows} stat windows for ${players.length} players`);
+  await flush();
+  console.log(
+    `attributor: ${label} stat windows: ${res.players} players, ${res.windows} windows computed, ` +
+      `${res.inserted} inserted, ${res.updated} updated` +
+      (DRY_RUN ? " (DRY RUN: would-write counts, nothing written)" : ""),
+  );
+  return res;
 }
 
 /**
@@ -463,20 +681,74 @@ async function rebuildMapClassPlaytime(): Promise<void> {
   console.log("attributor: map_class_playtime rebuilt");
 }
 
+/** map_class_playtime only depends on stat_windows: rebuild when a pass wrote a
+ * row that can move it (and once on start) */
+let mapDirty = true;
+let lastFullAt = 0;
+/** DB time at the start of the last pass whose windows were built OK */
+let lastPassStartedAt: Date | null = null;
+
+async function dbNow(): Promise<Date> {
+  const [r] = (await db.execute(sql`select now() as now`)) as unknown as { now: string | Date }[];
+  return new Date(r!.now);
+}
+
+const rssMb = (): number => Math.round(process.memoryUsage().rss / 1e6);
+
+/**
+ * One attributor pass. DRY_RUN runs this same control flow (full on the first
+ * pass, incremental afterwards off the in-memory watermark); only the writes are
+ * swapped for read-only comparisons, and attribution scoring is skipped.
+ * TODO(presence): player_presence (migration 0018) can corroborate attribution
+ * and pure-map windows once the presence sampler has history; not wired in yet.
+ */
+async function pass(): Promise<void> {
+  const passStartedAt = await dbNow();
+  if (!DRY_RUN) await attributeParticipants();
+
+  const full = lastPassStartedAt === null || Date.now() - lastFullAt >= FULL_RECOMPUTE_EVERY_MS;
+  const t0 = Date.now();
+  if (full) {
+    await buildStatWindows(await allEligiblePlayers(), "full");
+    lastFullAt = Date.now();
+  } else {
+    const since = new Date(lastPassStartedAt!.getTime() - ATTRIBUTION_WATERMARK_MARGIN_MS);
+    await buildStatWindows(await changedPlayers(since), "incremental");
+  }
+  console.log(
+    `attributor: ${full ? "full" : "incremental"} window build took ${Date.now() - t0}ms (rss ${rssMb()}MB)`,
+  );
+  lastPassStartedAt = passStartedAt;
+
+  if (mapDirty) {
+    if (DRY_RUN) console.log("attributor: map_class_playtime WOULD rebuild (dry run)");
+    else await rebuildMapClassPlaytime();
+    mapDirty = false;
+  } else {
+    console.log("attributor: map_class_playtime inputs unchanged, rebuild skipped");
+  }
+}
+
 async function main(): Promise<void> {
-  console.log("attributor started");
-  for (;;) {
+  console.log(
+    `attributor started${DRY_RUN ? " (DRY RUN: computes + compares, writes nothing)" : ""}`,
+  );
+  for (let n = 1; ; n++) {
     const start = Date.now();
     try {
-      await attributeParticipants();
-      await buildStatWindows();
-      await rebuildMapClassPlaytime();
-      console.log(`attributor pass done in ${Date.now() - start}ms`);
+      await pass();
+      console.log(`attributor pass ${n} done in ${Date.now() - start}ms (rss ${rssMb()}MB)`);
     } catch (err) {
       console.error("attributor run failed:", err);
     }
+    if (DRY_RUN) {
+      if (n >= DRY_RUN_PASSES) break;
+      await Bun.sleep(DRY_RUN_SLEEP_MS);
+      continue;
+    }
     await Bun.sleep(INTERVAL_MS);
   }
+  if (DRY_RUN) process.exit(0);
 }
 
 await main();
