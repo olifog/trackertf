@@ -111,16 +111,20 @@ async function scoreParticipant(name: string, startedAt: Date): Promise<Scored |
 
   // Candidate profiles by name — GIN pg_trgm index on lower(personaname) serves
   // the `%` fuzzy predicate; exact normalized matches always pass it.
-  const candRows = (await db.execute(sql`
-    select steamid, tf2_minutes_2wk,
-      similarity(lower(personaname), ${norm}) as sim,
-      (regexp_replace(lower(btrim(personaname)), '\\s+', ' ', 'g') = ${norm}) as exact
-    from players
-    where personaname is not null
-      and lower(personaname) % ${norm}
-    order by exact desc, sim desc
-    limit 50
-  `)) as unknown as Record<string, unknown>[];
+  // reads go through Bun SQL (`bulk`), not postgres.js: with the presence
+  // sampler live this runs ~2-6k times a pass, and postgres.js under Bun
+  // retains result rows (memory note bun-postgres-row-leak)
+  const candRows = (await bulk.unsafe(
+    `select steamid, tf2_minutes_2wk,
+       similarity(lower(personaname), $1) as sim,
+       (regexp_replace(lower(btrim(personaname)), '\\s+', ' ', 'g') = $1) as exact
+     from players
+     where personaname is not null
+       and lower(personaname) % $1
+     order by exact desc, sim desc
+     limit 50`,
+    [norm],
+  )) as Record<string, unknown>[];
   if (candRows.length === 0) return null;
 
   const steamids = candRows.map((r) => String(r["steamid"]));
@@ -131,24 +135,23 @@ async function scoreParticipant(name: string, startedAt: Date): Promise<Scored |
   // through the window the name was seen. Identical query to matches.ts.
   const corroborated = new Set<string>();
   const startIso = startedAt.toISOString();
-  const deltaRows = (await db.execute(sql`
-    with snaps as (
-      select steamid, fetched_at, tf2_minutes,
-        lead(tf2_minutes) over w as next_min,
-        lead(fetched_at) over w as next_at
-      from player_stat_snapshots
-      where steamid in (
-        select value from jsonb_array_elements_text(${JSON.stringify(steamids)}::jsonb)
-      )
-      window w as (partition by steamid order by fetched_at)
-    )
-    select distinct steamid
-    from snaps
-    where fetched_at <= ${startIso}::timestamptz
-      and next_at >= ${startIso}::timestamptz
-      and tf2_minutes is not null and next_min is not null
-      and next_min > tf2_minutes
-  `)) as unknown as Record<string, unknown>[];
+  const deltaRows = (await bulk.unsafe(
+    `with snaps as (
+       select steamid, fetched_at, tf2_minutes,
+         lead(tf2_minutes) over w as next_min,
+         lead(fetched_at) over w as next_at
+       from player_stat_snapshots
+       where steamid in (select value from jsonb_array_elements_text($1::jsonb))
+       window w as (partition by steamid order by fetched_at)
+     )
+     select distinct steamid
+     from snaps
+     where fetched_at <= $2::timestamptz
+       and next_at >= $2::timestamptz
+       and tf2_minutes is not null and next_min is not null
+       and next_min > tf2_minutes`,
+    [JSON.stringify(steamids), startIso],
+  )) as Record<string, unknown>[];
   for (const r of deltaRows) corroborated.add(String(r["steamid"]));
 
   let best: Scored | null = null;
@@ -199,7 +202,7 @@ async function scoreParticipant(name: string, startedAt: Date): Promise<Scored |
  * later re-score, once the snapshot evidence for its window is complete.
  */
 async function attributeParticipants(): Promise<void> {
-  const pending = (await db.execute(sql`
+  const pending = (await bulk.unsafe(`
     select mp.segment_id, mp.name, ms.started_at
     from match_participants mp
     join match_segments ms on ms.id = mp.segment_id
@@ -212,7 +215,7 @@ async function attributeParticipants(): Promise<void> {
           and now() > ms.started_at + make_interval(hours => ${RESCORE_AFTER_HOURS})))
     order by (mp.attribution_checked_at is null) desc, ms.started_at desc
     limit ${MAX_ATTRIBUTE_PER_PASS}
-  `)) as unknown as { segment_id: string | number; name: string; started_at: string | Date }[];
+  `)) as { segment_id: string | number; name: string; started_at: string | Date }[];
 
   let written = 0;
   const checked: { segment_id: number; name: string }[] = [];
