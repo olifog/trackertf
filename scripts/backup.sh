@@ -19,7 +19,11 @@ set +a
 BACKUP_DIR="$PWD/backups"
 mkdir -p "$BACKUP_DIR"
 FILE="trackertf-$(date -u +%F).dump"
-trap 'rm -f "$BACKUP_DIR/$FILE.partial"' EXIT
+# The local dump is ~11GB (Dec 2026), and it must never accumulate: a silently
+# failing upload once left six on disk (95% full). Clear leftovers up front,
+# always delete this run's file on exit, and log failures loudly.
+rm -f "$BACKUP_DIR"/trackertf-*.dump "$BACKUP_DIR"/*.partial
+trap 'rc=$?; rm -f "$BACKUP_DIR/$FILE" "$BACKUP_DIR/$FILE.partial"; [ $rc -ne 0 ] && echo "$(date -u +%FT%TZ) !!! BACKUP FAILED (exit $rc)"; exit $rc' EXIT
 
 echo "$(date -u +%FT%TZ) dumping to $BACKUP_DIR/$FILE"
 # -Fc: compressed custom format (pg_restore -j works on it); --no-owner/--no-acl
@@ -31,5 +35,4 @@ echo "$(date -u +%FT%TZ) dump ok ($(du -h "$BACKUP_DIR/$FILE" | cut -f1)), uploa
 docker compose run --rm -T --no-deps -v "$BACKUP_DIR:/backups:ro" crawler \
   bun run src/backup-upload.ts "/backups/$FILE"
 
-rm -f "$BACKUP_DIR/$FILE"
 echo "$(date -u +%FT%TZ) done"

@@ -32,9 +32,13 @@ const client = new Bun.S3Client({
 
 const key = `${PREFIX}${path.split("/").pop()}`;
 const started = Date.now();
-const writer = client.file(key).writer({ partSize: 64 * 1024 * 1024, queueSize: 4, retry: 3 });
-for await (const chunk of src.stream()) await writer.write(chunk);
-await writer.end();
+// Hand Bun the FILE, not a JS stream: its native S3 client streams a BunFile
+// from disk as a multipart upload with bounded memory. The first version
+// pumped src.stream() into file(key).writer(), but NetworkSink.write() returns
+// a plain number while buffering, so `await` applied no backpressure: the
+// reader slurped the 11GB dump into memory and the uploader was OOM-killed at
+// the 1g crawler limit, about 5s in, every night from 2026-12-12 to 12-17.
+await client.write(key, src);
 
 const uploaded = await client.size(key);
 if (uploaded !== bytes) throw new Error(`upload size mismatch for ${key}: ${uploaded} != ${bytes}`);
