@@ -9,7 +9,8 @@
  * index they reach on each axis, equipped_items is scanned ONCE and grouped
  * by (hours bucket, active bucket, class, slot, defindex), and each population
  * then sums the buckets at or above its thresholds. Output is identical to the
- * per-population query (same rollups, same denominators).
+ * per-population query (same rollups, same denominators, same usage %),
+ * EXCEPT `count` on class = Any rows, which is now DISTINCT players (DIST_T).
  */
 
 /** min lifetime minutes: everyone / 500h / 1000h / 2000h / 4000h */
@@ -35,6 +36,8 @@ function bucketIndex(expr: string, thresholds: readonly number[]): string {
 /** temp-table names used by the statements below (dropped on commit) */
 const PLAYERS_T = "_usage_players";
 const EQ_T = "_usage_eq";
+const MULTI_T = "_usage_multi";
+const DIST_T = "_usage_dist";
 
 /**
  * Statements to run IN ORDER inside one transaction. The last one inserts
@@ -47,7 +50,7 @@ export function usageStatsStatements(target: string): string[] {
   return [
     // every player any population can contain, tagged with bucket indices
     `create temp table ${PLAYERS_T} on commit drop as
-      select p.steamid,
+      select p.steamid, p.steamid::bigint as sid,
         ${bucketIndex("coalesce(p.tf2_minutes, 0)", HOURS_BUCKETS)} as hb,
         ${bucketIndex("coalesce(p.tf2_minutes_2wk, 0)", ACTIVE_2WK_BUCKETS)} as ab
       from players p
@@ -61,6 +64,74 @@ export function usageStatsStatements(target: string): string[] {
       join ${PLAYERS_T} up using (steamid)
       group by 1, 2, 3, 4, 5`,
     `analyze ${EQ_T}`,
+    // ---- distinct players for class = Any rows --------------------------
+    // Those rows' `count` used to be a SUM of per-class counts, so a player who
+    // runs one item on several classes (pistol, shotgun, all-class cosmetics
+    // and taunts) was counted once per class: Pistol showed 712k players with
+    // n = 579k. Usage % keeps the summed equip count (it divides by per-class
+    // opportunities); only the displayed `count` becomes distinct players.
+    //
+    // Only multi-class items (or reskin groups) can double count, and no item
+    // occupies two slots on one class (item_class_slots), so per-class rows
+    // are already distinct. So: take only multi-class rows, group each player's
+    // copies of an item (raw defindex, and reskin gid) into a SLOT bitmask, and
+    // count players per (cell, key, mask). Per-slot and any-slot distinct counts
+    // then fall out of the mask bits, and cells (disjoint player sets) add up
+    // across the threshold grid.
+    //
+    // Verified on one snapshot against the exact per-player GROUPING SETS version
+    // (559s): identical on all 1,087,722 rows except 12 counts off by +1. Those
+    // are single-class items (Sandman, Dead Ringer) that one player's data has in
+    // two slots on the same class, which item_class_slots says can't happen. That
+    // anomaly keeps the old summed count; it isn't worth a second scan.
+    //
+    // Cost (Dec 2026, 35M equipped rows): ~35-45s. The two levers that took it from
+    // 120-240s: a SEQUENTIAL scan (the defindex index made a bitmap heap scan
+    // that read 336k blocks randomly) and integer steamid keys (sorting text
+    // steamids with collation spilled for ~70s).
+    `create temp table ${MULTI_T} on commit drop as
+      with g as (
+        select coalesce(s.reskin_group, s.defindex) gid,
+               bool_or(cardinality(coalesce(s.used_by_classes, '{}')) <> 1) member_multi,
+               count(distinct c.c) ncls
+        from item_schema s left join lateral unnest(s.used_by_classes) c(c) on true
+        group by 1
+      )
+      select s.defindex, coalesce(s.reskin_group, s.defindex) gid,
+             cardinality(coalesce(s.used_by_classes, '{}')) <> 1 as raw_multi,
+             (g.member_multi or g.ncls <> 1) as gid_multi
+      from item_schema s join g on g.gid = coalesce(s.reskin_group, s.defindex)`,
+    `analyze ${MULTI_T}`,
+    "set local enable_bitmapscan = off",
+    "set local enable_indexscan = off",
+    "set local enable_indexonlyscan = off",
+    // ~14M (player, item) rows sorted on integer keys fit in memory at 512MB
+    // (spills, and roughly doubles, at the analyser's 192MB)
+    "set local work_mem = '512MB'",
+    `create temp table ${DIST_T} on commit drop as
+      with per as (
+        select e.steamid::bigint sid,
+               grouping(e.defindex) = 1 as merged,
+               coalesce(e.defindex, coalesce(m.gid, e.defindex)) k,
+               bit_or(1 << e.slot)::int sm
+        from equipped_items e
+        -- unknown items (not in item_schema) are treated as multi-class: safe,
+        -- since a distinct count never exceeds the sum it replaces
+        left join ${MULTI_T} m using (defindex)
+        where coalesce(m.raw_multi, true) or coalesce(m.gid_multi, true)
+        group by grouping sets (
+          (e.steamid::bigint, e.defindex),
+          (e.steamid::bigint, coalesce(m.gid, e.defindex))
+        )
+      )
+      select up.hb, up.ab, per.merged, per.k as d, per.sm, count(*)::int n
+      from per join ${PLAYERS_T} up on up.sid = per.sid
+      group by 1, 2, 3, 4, 5`,
+    "set local enable_bitmapscan = on",
+    "set local enable_indexscan = on",
+    "set local enable_indexonlyscan = on",
+    "set local work_mem = '192MB'",
+    `analyze ${DIST_T}`,
     `insert into ${target}
         (defindex, class_num, slot, active_minutes_2wk, minutes_threshold, merge_reskins,
          usage, count, sample_size, computed_at)
@@ -140,6 +211,19 @@ export function usageStatsStatements(target: string): string[] {
         from item_class_slots ics
         join item_schema s on s.defindex = ics.defindex
         group by 1, 2
+      ),
+      -- distinct players per population for class = Any rows (see DIST_T):
+      -- any slot = every mask; a specific slot = masks with that bit set
+      dist_any as (
+        select pp.pi, d.merged, d.d, sum(d.n)::int n
+        from pops pp join ${DIST_T} d on d.hb >= pp.hi and d.ab >= pp.ai
+        group by 1, 2, 3
+      ),
+      dist_slot as (
+        select pp.pi, d.merged, sl.s as slot, d.d, sum(d.n)::int n
+        from pops pp join ${DIST_T} d on d.hb >= pp.hi and d.ab >= pp.ai
+        join generate_series(0, 15) sl(s) on (d.sm & (1 << sl.s)) <> 0
+        group by 1, 2, 3, 4
       )
       select
         r.defindex, r.class_num, r.slot, pp.active2wk, pp.minutes, r.merged,
@@ -151,10 +235,20 @@ export function usageStatsStatements(target: string): string[] {
           else coalesce(
             case when r.merged then gs.n else os.n end,
             case when r.merged then g.n else o.n end, 9) end),
-        r.c, t.n, now()
+        -- displayed player count: distinct players on class = Any rows (the
+        -- summed r.c above stays the usage numerator); items with no DIST_T
+        -- row are single-class, where the sum already is distinct
+        case when r.class_num = -1
+          then coalesce(case when r.slot = -1 then da.n else ds.n end, r.c)
+          else r.c end,
+        t.n, now()
       from rollups r
       join total t on t.pi = r.pi
       join pops pp on pp.pi = r.pi
+      left join dist_any da on r.class_num = -1 and r.slot = -1
+        and da.pi = r.pi and da.merged = r.merged and da.d = r.defindex
+      left join dist_slot ds on r.class_num = -1 and r.slot <> -1
+        and ds.pi = r.pi and ds.merged = r.merged and ds.slot = r.slot and ds.d = r.defindex
       left join own_classes o on o.defindex = r.defindex
       left join group_classes g on g.gid = r.defindex
       left join own_slot os on os.defindex = r.defindex and os.slot = r.slot

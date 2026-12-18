@@ -61,8 +61,10 @@ const setWorkMem = sql.raw(`set local work_mem = '${ANALYSER_WORK_MEM}'`);
  * loadout paired with any idle signal, now clears it.
  */
 async function recomputeBotness(): Promise<void> {
+  // NO raised work_mem here: measured in both orders (2026-12-09), the botness
+  // scorer takes 109-122s at 192MB vs 64s at the 4MB default, so the bigger
+  // budget picks a worse plan for this query. The other steps keep it.
   await db.transaction(async (tx) => {
-    await tx.execute(setWorkMem);
     await tx.execute(sql`
     with class_agg as (
       select
